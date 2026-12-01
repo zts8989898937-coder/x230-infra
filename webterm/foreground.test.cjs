@@ -135,7 +135,7 @@ for (const [profile, browserType, settings] of [
         const st = paneHistState.get(pane);
         st.inputEl.value = '未发送的草稿';
         st.inputEl.dispatchEvent(new Event('input', {bubbles: true}));
-        st.searchEl.focus();
+        st.inputEl.focus();
         const stream = st.es;
         const connections = historyConnections.length;
         window.dispatchEvent(new Event('pagehide'));
@@ -148,11 +148,11 @@ for (const [profile, browserType, settings] of [
         stream.dispatchEvent(new MessageEvent('hist', {data: JSON.stringify({sess: pane.dataset.sess, cmd: 'claude', turns: []})}));
         return {closedWhileAway, newStreams, draft: st.inputEl.value,
           oldEventsIgnored: (st.streamRevision || 0) === revision,
-          searchStillFocused: document.activeElement === st.searchEl,
+          inputStillFocused: document.activeElement === st.inputEl,
           historyStillOpen: st.root.classList.contains('open')};
       });
       assert.deepEqual(result, {closedWhileAway: true, newStreams: 1, draft: '未发送的草稿', oldEventsIgnored: true,
-        searchStillFocused: true, historyStillOpen: true});
+        inputStillFocused: true, historyStillOpen: true});
     });
 
     if (profile !== 'desktop') {

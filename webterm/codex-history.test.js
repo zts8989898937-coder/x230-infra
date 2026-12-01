@@ -65,3 +65,74 @@ test('oversized rollout files fall back without being loaded', async t => {
   await fs.truncate(f.file, 64 * 1024 * 1024 + 1);
   assert.equal(await f.read('Test thread | /work', '/work'), null);
 });
+
+test('a verified pane keeps its rollout during capture lag and transient lookup failure', async t => {
+  const f = await fixture(t);
+  const binding = {};
+  const read = prompts => f.read('Test thread | /work', '/work', prompts.map(prompt => ({ prompt })), binding);
+  assert.equal((await read(['问题24']))?.threadId, 'thread-one');
+  const next = '一个已经显示在终端但尚未写入文件的新问题';
+  assert.equal((await read(['问题24', next]))?.turns.length, 25);
+  await fs.appendFile(f.file, line(msg('user', next, 'next')));
+  assert.equal((await read(['问题24', next]))?.turns.length, 26);
+  f.db.prepare('DELETE FROM threads').run();
+  assert.equal((await read([]))?.turns.length, 26);
+  assert.equal(await f.read('Test thread | /work', '/work', [], {}), null);
+});
+
+test('an in-process thread switch needs strong evidence on two consecutive captures', async t => {
+  const f = await fixture(t);
+  const other = path.join(path.dirname(f.file), 'two.jsonl');
+  const binding = {};
+  const read = (spinner, ...prompts) => f.read(spinner + ' Test thread | /work', '/work', prompts.map(prompt => ({prompt})), binding);
+  assert.equal((await read('⠙', '问题24')).threadId, 'thread-one');
+  f.db.prepare('INSERT INTO threads VALUES(?,?,?,?,?)')
+    .run('thread-two', 'Test thread', 'other', '/work', other);
+  const first = '新对话的第一个独有问题';
+  const second = '用第二个独有问题确认这是真正切换了对话';
+  await fs.writeFile(other, line({ type:'session_meta', payload:{ id:'thread-two', cwd:'/work' } }) +
+    line(msg('user', first)) + line(msg('user', second)));
+  assert.equal((await read('⠹', second)).threadId, 'thread-one');
+  assert.equal((await read('⠸', second)).threadId, 'thread-one');
+  assert.equal((await read('⠼', first, second)).threadId, 'thread-one');
+  assert.equal((await read('⠴', '问题24')).threadId, 'thread-one');
+  assert.equal((await read('⠦', first, second)).threadId, 'thread-one');
+  assert.equal((await read('⠧', first, second)).threadId, 'thread-two');
+});
+
+test('a token-only append updates the bound rollout snapshot', async t => {
+  const f = await fixture(t);
+  const binding = {};
+  const read = () => f.read('Test thread | /work', '/work', [{prompt: '问题24'}], binding);
+  const initial = await read();
+  const tokens = {input_tokens: 300, cached_input_tokens: 280, output_tokens: 20, reasoning_output_tokens: 8, total_tokens: 320};
+  const entry = line({type:'event_msg', payload:{type:'token_count', info:{total_token_usage:tokens, last_token_usage:tokens}}});
+  await fs.appendFile(f.file, entry.slice(0, -1));
+  assert.equal((await read()).sessionUsage, undefined);
+  await fs.appendFile(f.file, '\n' + entry);
+  const updated = await read();
+  assert.deepEqual(updated.turns, initial.turns);
+  assert.equal(updated.sessionUsage?.totalTokens, 320);
+  assert.equal((await read()).sessionUsage?.cachedInputTokens, 280);
+});
+
+test('retained Codex history cannot verify usage without visible evidence or when a competing thread matches', async t => {
+  const f = await fixture(t);
+  const binding = {};
+  const prompt = '可见提示足够长但两个会话可能同时包含它';
+  await fs.appendFile(f.file, line(msg('user', prompt)));
+  const read = (...prompts) => f.read('Test thread | /work', '/work', prompts.map(prompt => ({prompt})), binding);
+
+  await read();
+  assert.equal(binding.usageVerified, false);
+  assert.equal((await read('不同的上一条提示', prompt)).threadId, 'thread-one');
+  assert.equal(binding.usageVerified, false);
+  assert.equal((await read(prompt)).threadId, 'thread-one');
+  assert.equal(binding.usageVerified, true);
+
+  const other = path.join(path.dirname(f.file), 'two.jsonl');
+  f.db.prepare('INSERT INTO threads VALUES(?,?,?,?,?)').run('thread-two', 'Test thread', 'other', '/work', other);
+  await fs.writeFile(other, line({type:'session_meta', payload:{id:'thread-two', cwd:'/work'}}) + line(msg('user', prompt)));
+  assert.equal((await read(prompt)).threadId, 'thread-one');
+  assert.equal(binding.usageVerified, false);
+});

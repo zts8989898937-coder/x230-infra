@@ -22,7 +22,7 @@ test('desktop and narrow layouts can open and search a 250-turn Codex history', 
 
   for (const width of [1440, 390]) {
     await t.test(width + 'px', async t => {
-      const context = await browser.newContext({ viewport: { width, height: 900 } });
+      const context = await browser.newContext({ viewport: { width, height: 900 }, hasTouch: width === 390 });
       t.after(() => context.close());
       await context.addInitScript(sess => {
         if (window.top !== window) return;
@@ -62,20 +62,14 @@ test('desktop and narrow layouts can open and search a 250-turn Codex history', 
       assert.match(await page.locator('.hist-list').innerText(), /答复 0/);
       await page.locator('.hist-back-latest').click();
       assert.match(await page.locator('.hist-list').innerText(), /答复 249/);
-      await page.locator('.hist-search').fill('问题 100');
-      assert.match(await page.locator('.hist-list').innerText(), /答复 100/);
-      const search = page.locator('.hist-search');
+      assert.equal(await page.locator('[data-act="filter"]').count(), 0);
       const badge = page.locator('.hist-banner .hist-agent-model');
-      assert.ok(await badge.isVisible());
-      await search.fill('没有这条对话');
-      assert.match(await page.locator('.hist-empty').innerText(), /没有匹配/);
       assert.ok(await badge.isVisible());
       assert.equal(await badge.innerText(), history.model);
 
       const apply = data => page.evaluate(data => applyHistData(getFocusedPaneEl(), data, false, false), data);
       displayedHistory = { ...history, turns: [] };
       await apply(displayedHistory);
-      await search.clear();
       await badge.waitFor({ timeout: 2000 });
       assert.equal(await badge.innerText(), history.model);
 
@@ -93,6 +87,38 @@ test('desktop and narrow layouts can open and search a 250-turn Codex history', 
       assert.ok(await card.evaluate(node => node.isConnected));
       await apply({ ...displayedHistory, model: 'Gemini 4 Neon · medium' });
       assert.equal(await badge.innerText(), 'Gemini 4 Neon · medium');
+
+      const body = '• Ran ls\n  └ fixture.txt\n\n新回复';
+      const replaceReply = async footer => {
+        displayedHistory = {
+          ...displayedHistory,
+          turns: [turns[0], { ...turns[1], reply: footer ? body + '\n' + footer : body }]
+        };
+        await apply(displayedHistory);
+      };
+      await replaceReply('');
+      const step = page.locator('.hist-list .hist-step-pre');
+      const stepNode = await step.elementHandle();
+      const footer = page.locator('.hist-turn-footer');
+      await replaceReply('✻ Brewed for 2s');
+      assert.equal(await footer.innerText(), '✻ Brewed for 2s');
+      assert.equal((await page.locator('.hist-list .hist-reply').innerText()).trim(), '新回复');
+      await replaceReply('Opus 4.6 | ctx 15%');
+      assert.equal(await footer.innerText(), 'Opus 4.6 | ctx 15%');
+      await replaceReply('');
+      assert.equal(await footer.count(), 0);
+      assert.ok(await stepNode.evaluate(node => node.isConnected));
+      if (width === 390) {
+        const copy = page.getByRole('button', { name: '复制代码' });
+        assert.ok(await page.evaluate(() => matchMedia('(hover:none)').matches));
+        assert.ok(await copy.isVisible());
+        assert.equal(await copy.evaluate(el => getComputedStyle(el).opacity), '1');
+        await page.evaluate(() => {
+          window.copyTextTop = text => { window.testCopiedText = text; return true; };
+        });
+        await copy.tap();
+        assert.equal(await page.evaluate(() => window.testCopiedText), await step.textContent());
+      }
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       assert.deepEqual(errors, []);
     });

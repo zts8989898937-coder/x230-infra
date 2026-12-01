@@ -3,10 +3,23 @@
 export HTTPS_PROXY=http://127.0.0.1:7897
 export HTTP_PROXY=http://127.0.0.1:7897
 
-TOPIC="x230-<REDACTED_TOPIC>"
+TOPIC="x230-alerts"
 URL="http://127.0.0.1:2586/$TOPIC"
 
-out=$(checkupdates 2>/dev/null)
+update_rc=1
+out=""
+for _try in 1 2 3; do
+  update_rc=0
+  out=$(checkupdates) || update_rc=$?
+  case "$update_rc" in
+    0|2) break ;;
+  esac
+  [ "$_try" -lt 3 ] && sleep 10
+done
+case "$update_rc" in
+  0|2) ;;
+  *) echo "checkupdates failed after 3 attempts (exit $update_rc)" >&2; exit "$update_rc" ;;
+esac
 n=$(echo "$out" | grep -c .)
 
 last_syu=$(grep -E 'Running .*-Syu' /var/log/pacman.log 2>/dev/null | tail -n1 | sed -n 's/^\[\([^]]*\)\].*/\1/p' || true)
@@ -39,4 +52,4 @@ ${names}
 $([ -n "$imp" ] && echo "⚠️ 重要组件: ${imp}")
 👉 ${advice}"
 
-curl -s -H "Title: Arch 滚更提醒" -H "Tags: $tags" -H "Priority: $prio" -d "$msg" "$URL" > /dev/null
+curl -4 --noproxy '*' -fsS --connect-timeout 5 --max-time 15 -H "Title: Arch 滚更提醒" -H "Tags: $tags" -H "Priority: $prio" -d "$msg" "$URL" > /dev/null

@@ -40,6 +40,41 @@ test('mobile terminal', async t => {
     });
     await page.goto(origin);
 
+    await t.test('the toolbar, wallpaper and ttyd frame follow a displaced visible viewport', async () => {
+      const viewportHeight = await page.evaluate(() => visualViewport.height);
+      const atBottom = (height, top) => page.waitForFunction(({ height, top }) => {
+        const closerThanPixel = (a, b) => Math.abs(a - b) < 1;
+        const rect = selector => document.querySelector(selector)?.getBoundingClientRect();
+        const app = rect('#app');
+        const frame = document.querySelector('.pane.focused iframe');
+        return app && frame && closerThanPixel(app.top, top) &&
+          ['#app', '#wall-backdrop', '#mobile-keybar'].every(sel => closerThanPixel(rect(sel)?.bottom, height + top)) &&
+          closerThanPixel(rect('#stage').bottom, rect('#mobile-keybar').top) &&
+          closerThanPixel(frame.contentWindow.innerHeight, frame.clientHeight) &&
+          closerThanPixel(frame.getBoundingClientRect().bottom, rect('#stage').bottom);
+      }, { height, top });
+
+      try {
+        await page.evaluate(() => {
+          Object.defineProperties(visualViewport, {
+            height: { value: 400, configurable: true },
+            offsetTop: { value: 36, configurable: true }
+          });
+          visualViewport.dispatchEvent(new Event('resize'));
+        });
+        await atBottom(400, 36);
+        assert.equal(await page.locator('html').evaluate(el => el.classList.contains('kb-open')), true);
+      } finally {
+        await page.evaluate(() => {
+          delete visualViewport.height;
+          delete visualViewport.offsetTop;
+          visualViewport.dispatchEvent(new Event('resize'));
+        });
+      }
+      await atBottom(viewportHeight, 0);
+      assert.equal(await page.locator('html').evaluate(el => el.classList.contains('kb-open')), false);
+    });
+
     await t.test('active tab and add button remain visible with many tabs', async () => {
       const positions = await page.evaluate(() => {
         const list = document.querySelector('#tablist').getBoundingClientRect();
@@ -111,7 +146,8 @@ test('mobile terminal', async t => {
       const keybar = page.locator('#mobile-keybar');
       const toolbarUpload = page.locator('#upload-btn');
       assert.equal(await keybar.isVisible(), true);
-      assert.equal(await toolbarUpload.isVisible(), true);
+      // Default compact chrome hides the duplicate upload action on phones.
+      assert.equal(await toolbarUpload.isVisible(), false);
 
       await page.locator('#hist-btn').tap();
       const history = page.locator('.pane.focused .pane-hist.open');
@@ -120,6 +156,8 @@ test('mobile terminal', async t => {
       for (const selector of ['[data-act="hist-upload"]', '.hist-send', '[data-send="ctrlc"]']) {
         assert.equal(await history.locator(selector).isVisible(), true);
       }
+      assert.equal(await history.locator('[data-act="filter"]').count(), 0);
+      assert.equal(await history.locator('[data-act="live"]').count(), 0);
       const compose = history.locator('.hist-compose');
       const input = compose.locator('.hist-input');
       const sess = await page.locator('.pane.focused').getAttribute('data-sess');
@@ -131,12 +169,10 @@ test('mobile terminal', async t => {
         await page.evaluate(() => window.mobileTestFinish.at(-1)({ ok: true }));
       }
       assert.equal(await input.inputValue(), '未发出的草稿');
-      await history.locator('[data-act="live"]').tap();
-      assert.equal(await history.locator('.hist-live [data-terminal-key="up"]').isVisible(), true);
-      assert.equal(await history.locator('.hist-live [data-terminal-key="enter"]').isVisible(), true);
       await history.locator('[data-act="close"]').tap();
       assert.equal(await keybar.isVisible(), true);
-      assert.equal(await toolbarUpload.isVisible(), true);
+      // Default compact chrome hides the duplicate upload action on phones.
+      assert.equal(await toolbarUpload.isVisible(), false);
     });
 
     await t.test('restored splits show one selectable pane on phones and both panes at desktop size', async () => {
@@ -204,9 +240,10 @@ test('mobile terminal', async t => {
       await page.evaluate(() => window.applyMobileHistory('简短回复'));
       assert.equal(await jump.isVisible(), false);
       assert.equal(await page.locator('#paste').isVisible(), false);
+      assert.equal(await page.locator('#wall-btn').count(), 0);
       const status = await page.locator('#quota-pill').boundingBox();
-      const wallpaper = await page.locator('#wall-btn').boundingBox();
-      assert.ok(Math.abs(status.y - wallpaper.y) <= 2);
+      const layoutBtn = await page.locator('#window-schedule').boundingBox();
+      assert.ok(Math.abs(status.y - layoutBtn.y) <= 2);
 
       const input = page.locator('.pane.focused .hist-input');
       await input.tap();
@@ -240,6 +277,65 @@ test('mobile terminal', async t => {
       await page.mouse.click(copy.x + copy.width / 2, copy.y + copy.height / 2);
       assert.deepEqual(await input.evaluate(el => [el === document.activeElement, el.selectionStart, el.selectionEnd]), [true, 2, 4]);
       assert.equal(await page.evaluate(() => window.readTestClipboard()), '复制的终端文字');
+    });
+
+    await t.test('collapsing conversation and older drawer animate smoothly and cancel on rapid reopen', async () => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.evaluate(() => {
+        const pane = getFocusedPaneEl();
+        openHistoryOverlay(pane, true, 'manual');
+        applyHistData(pane, {
+          sess: pane.dataset.sess, agent: 'agy', cmd: 'agy', model: 'Gemini 4 Neon',
+          turns: [
+            { index: 1, summary: '第一轮问题', prompt: '第一轮问题', reply: '第一轮回复' },
+            { index: 2, summary: '第二轮问题', prompt: '第二轮问题', reply: '第二轮回复' }
+          ]
+        }, true, false);
+      });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+
+      const toggle = page.locator('.pane.focused .hist-older-toggle');
+      await toggle.tap();
+      assert.equal(await page.locator('.pane.focused .hist-older-list').isVisible(), true);
+      await toggle.tap();
+      const drawerClosing = await page.locator('.pane.focused .hist-older-list').evaluate(el => el.classList.contains('closing'));
+      assert.equal(drawerClosing, true);
+      await page.locator('.pane.focused .hist-older-list').waitFor({ state: 'detached', timeout: 1000 });
+
+      await page.locator('.pane.focused .pane-hist [data-act="close"]').tap();
+      const midClose = await page.evaluate(() => {
+        const pane = getFocusedPaneEl();
+        return {
+          histActive: pane.classList.contains('hist-active'),
+          closing: pane.querySelector('.pane-hist').classList.contains('closing'),
+          toTerm: pane.classList.contains('hist-to-term') || pane.classList.contains('hist-term-bridging'),
+          keybarEntering: document.getElementById('mobile-keybar').classList.contains('mk-entering')
+        };
+      });
+      assert.deepEqual(midClose, { histActive: false, closing: true, toTerm: true, keybarEntering: true });
+
+      // Rapidly reopening mid-close must cleanly cancel the closing classes.
+      await page.locator('#hist-btn').tap();
+      const reopened = await page.evaluate(() => {
+        const pane = getFocusedPaneEl();
+        return {
+          histActive: pane.classList.contains('hist-active'),
+          closing: pane.querySelector('.pane-hist').classList.contains('closing'),
+          toTerm: pane.classList.contains('hist-to-term')
+        };
+      });
+      assert.deepEqual(reopened, { histActive: true, closing: false, toTerm: false });
+
+      await page.locator('.pane.focused .pane-hist [data-act="close"]').tap();
+      await page.locator('.pane.focused .pane-hist').waitFor({ state: 'hidden', timeout: 1000 });
+      await page.waitForTimeout(360);
+      const settled = await page.evaluate(() => ({
+        closing: getFocusedPaneEl().querySelector('.pane-hist').classList.contains('closing'),
+        toTerm: getFocusedPaneEl().classList.contains('hist-to-term'),
+        keybarEntering: document.getElementById('mobile-keybar').classList.contains('mk-entering'),
+        overflow: document.documentElement.scrollWidth > innerWidth
+      }));
+      assert.deepEqual(settled, { closing: false, toTerm: false, keybarEntering: false, overflow: false });
     });
     assert.deepEqual(errors, []);
   } finally {

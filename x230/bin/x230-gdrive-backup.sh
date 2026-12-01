@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # x230-gdrive-backup.sh — Google Drive 核心加密备份 + 包清单同步 + 工作产出兜底同步
 # 目标分布：
-#   1) gdrive:系统备份/x230-restic-core （restic 端到端强加密，保留 daily 4 / weekly 8 / monthly 12）
-#   2) gdrive:系统备份/x230-pkglists/    （脱敏系统包清单与开机服务清单）
-#   3) gdrive:工作产出/                 （调用 put-output-sync 兜底）
+#   1) gdrive-zts:系统备份/x230-restic-core （restic 端到端强加密，保留 daily 4 / weekly 8 / monthly 12）
+#   2) gdrive-zts:系统备份/x230-pkglists/    （脱敏系统包清单与开机服务清单）
+#   3) gdrive-zts:工作产出/                 （调用 put-output-sync 兜底）
 set -uo pipefail
 
 export HOME=/root
@@ -16,7 +16,7 @@ export RCLONE_TPSLIMIT_BURST=16
 export RCLONE_LOW_LEVEL_RETRIES=10
 export RCLONE_RETRIES=5
 export RCLONE_CONFIG=/home/zts/.config/rclone/rclone.conf
-export RESTIC_REPOSITORY="rclone:gdrive:系统备份/x230-restic-core"
+export RESTIC_REPOSITORY="rclone:gdrive-zts:系统备份/x230-restic-core"
 export RESTIC_PASSWORD_FILE="/home/zts/.config/restic/password"
 
 LOG=/var/log/x230-gdrive-backup.log
@@ -71,7 +71,7 @@ p_rc=$?
 log "restic forget/prune rc=$p_rc"
 
 # 3. 脱敏包清单与工作产出同步
-rclone copy /home/zts/backups/system-state "gdrive:系统备份/x230-pkglists" \
+rclone copy /home/zts/backups/system-state "gdrive-zts:系统备份/x230-pkglists" \
   --transfers 4 --checkers 8 --retries 3 >>"$LOG" 2>&1 || true
 runuser -u zts -- env HOME=/home/zts HTTPS_PROXY=http://127.0.0.1:7897 HTTP_PROXY=http://127.0.0.1:7897 \
   /usr/local/bin/put-output-sync >>"$LOG" 2>&1 || true

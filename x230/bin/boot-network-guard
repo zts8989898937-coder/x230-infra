@@ -13,9 +13,9 @@ CHECK_ONLY=0
 SOCK="${CLASH_SOCK:-/run/clash-verge-service/users/1000/verge-mihomo.sock}"
 AI_GROUP="🤖 AI专用"
 ENC_GROUP=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=""))' "$AI_GROUP")
-CANDS=("日本4-VIP88a" "日本1-VIP88a" "日本5-VIP88a" "2倍率-美国05" "10倍率-ai专用-美国05a")
+CANDS=("🇺🇸 自建-纽约独享(HK直连)" "🇺🇸 自建-纽约独享(HK分段加速)" "🇺🇸 自建-纽约独享(机场中转)" "日本4-VIP88a" "日本1-VIP88a" "日本5-VIP88a" "日本6-VIP88a")
 LOG="/var/log/boot-network-guard.log"
-NTFY_URL="http://127.0.0.1:2586/x230-<REDACTED_TOPIC>"
+NTFY_URL="http://127.0.0.1:2586/x230-alerts"
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG" >/dev/null 2>&1 || true; }
 
@@ -102,7 +102,7 @@ if [ "$CHECK_ONLY" -eq 0 ]; then
   [ -x /usr/local/bin/hk-direct-route.sh ] && /usr/local/bin/hk-direct-route.sh up || true
   [ -x /usr/local/bin/ts-mark-fix.sh ] && /usr/local/bin/ts-mark-fix.sh || true
 fi
-ip rule list | grep -q '192.0.2.10' || { degraded=1; notes+=("缺HK直连规则"); }
+ip rule list | grep -q '192.0.2.11' || { degraded=1; notes+=("缺HK直连规则"); }
 
 # 3. Clash TUN 与控制面就绪
 if [ "$CHECK_ONLY" -eq 0 ]; then

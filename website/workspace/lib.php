@@ -73,9 +73,12 @@ function sf_ws_with_lock(callable $fn)
     $path = sf_ws_attempts_path() . '.lock';
     $fp = @fopen($path, 'c');
     if ($fp === false) {
-        return $fn();
+        return null;
     }
-    @flock($fp, LOCK_EX);
+    if (!@flock($fp, LOCK_EX)) {
+        @fclose($fp);
+        return null;
+    }
     try {
         return $fn();
     } finally {
@@ -86,13 +89,14 @@ function sf_ws_with_lock(callable $fn)
 
 function sf_ws_rate_ok(int $limit = 8, int $window = 600): bool
 {
-    return sf_ws_with_lock(static function () use ($limit, $window): bool {
+    $res = sf_ws_with_lock(static function () use ($limit, $window): bool {
         $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? '?');
         $now = time();
         $all = sf_ws_attempts();
         $list = array_values(array_filter($all[$ip] ?? [], static fn ($t) => (int) $t > $now - $window));
         return count($list) < $limit;
     });
+    return $res === true;
 }
 
 function sf_ws_note_failure(): void
@@ -112,10 +116,12 @@ function sf_ws_note_failure(): void
 
 function sf_ws_clear_failures(): void
 {
-    $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? '?');
-    $all = sf_ws_attempts();
-    unset($all[$ip]);
-    @file_put_contents(sf_ws_attempts_path(), json_encode($all), LOCK_EX);
+    sf_ws_with_lock(static function (): void {
+        $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? '?');
+        $all = sf_ws_attempts();
+        unset($all[$ip]);
+        @file_put_contents(sf_ws_attempts_path(), json_encode($all), LOCK_EX);
+    });
 }
 
 function sf_ws_headers(): void

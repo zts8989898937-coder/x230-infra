@@ -1,1 +1,483 @@
-/home/zts/agent-share/工作产出/04-代码脚本/agy-warmd.py
+#!/usr/bin/env python3
+"""agy-warmd — agy CLI 预热池守护进程（给 dispatch 的 hydro 后端用）
+
+为什么需要它（2026-11-13 实测 + cli.log 证据）：
+  `agy -p` 每次都是全新进程，模型开口之前要付掉：进程拉起（~0.1s）→ keyring 读 token
+  （~0.8s）→ loadCodeAssist / fetchAvailableModels / 实验拉取 / quota 刷新（几串串行的
+  境外 round-trip，经 agy-tunnel 到 HK，~3–5s）。所以一个"只回 OK"的请求冷启动 9–14s，
+  其中 5s 跟模型无关。预热池把这部分在空闲时提前付掉，请求到达时只剩 prefill+生成。
+
+协议：Unix socket，一行 JSON 请求 → 一行 JSON 响应（一个连接一个请求）。
+  {"op":"run","model":"gemini-4-hydrogen-medium","cwd":"/path","prompt":"...","timeout":600}
+  → {"ok":true,"text":"...","ms":2500,"warm":true,"init_ms":0}
+  {"op":"status"} → {"pool":[{"key":..,"idle":..,"ready":..}],"rss_mb":..}
+  {"op":"stop"}   → 关闭守护进程
+
+策略：每个 (model, cwd) 保温 1 个进程；一个进程只服务一轮（避免上下文串味），
+用完后后台补位。最多保 3 个 key，LRU 淘汰；内存不足 1.2G 不补位；900s TTL；
+30 分钟无请求自动退出（dispatch 下次调用会自动拉起）。
+
+用法：
+  agy-warmd            # 前台跑（调试）
+  agy-warmd --start    # 后台拉起（dispatch 自动做，也可手动）
+  agy-warmd --status   # 看池子
+  agy-warmd --stop
+环境变量：AGY_WARMD_SOCK / AGY_WARMD_KEEP / AGY_WARMD_TTL / AGY_WARMD_IDLE_EXIT
+"""
+from __future__ import annotations
+
+import errno
+import json
+import os
+import queue
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+AGY = os.path.expanduser(os.environ.get("AGY_BIN") or "~/.local/bin/agy")
+
+
+def _agy_env() -> dict:
+    """agy 子进程需要代理：本机 TUN 路由缺失时直连会被墙（2026-11-13 实测）。"""
+    env = dict(os.environ)
+    if env.get("AGY_PROXY") == "off":
+        return env
+    proxy = env.get("AGY_PROXY") or "http://127.0.0.1:7897"
+    env.setdefault("HTTPS_PROXY", proxy)
+    env.setdefault("HTTP_PROXY", proxy)
+    env.setdefault("NO_PROXY", "127.0.0.1,localhost")
+    return env
+STATE = os.path.expanduser("~/.local/state")
+LOG_PATH = os.path.join(STATE, "agy-warmd.log")
+KEEP = max(1, int(os.environ.get("AGY_WARMD_KEEP") or 1))
+MAX_KEYS = max(1, int(os.environ.get("AGY_WARMD_MAX_KEYS") or 3))
+MAX_IDLE_TOTAL = max(1, int(os.environ.get("AGY_WARMD_MAX_IDLE") or 2))  # 全局空闲进程上限（每只 ~220MB）
+TTL = float(os.environ.get("AGY_WARMD_TTL") or 900)
+IDLE_EXIT = float(os.environ.get("AGY_WARMD_IDLE_EXIT") or 1800)
+INIT_WAIT = 90.0
+IDLE_ABORT = 90.0
+MIN_AVAIL_MB = float(os.environ.get("AGY_WARMD_MIN_AVAIL_MB") or 1200)
+
+
+def sock_path() -> str:
+    p = os.environ.get("AGY_WARMD_SOCK")
+    if p:
+        return p
+    base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    return os.path.join(base, f"agy-warmd-{os.getuid()}.sock")
+
+
+def log(msg: str) -> None:
+    line = f"{time.strftime('%F %T')} {msg}"
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(LOG_PATH, "a") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def mem_avail_mb() -> float:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return 9e9
+
+
+class WarmProc:
+    """一个完成 auth/init、等着收消息的 agy stream-json 进程。"""
+
+    def __init__(self, model: str, cwd: str, extra: list[str]):
+        self.model = model
+        self.cwd = cwd
+        self.q: queue.Queue = queue.Queue()
+        self.ready = threading.Event()
+        self.alive = True
+        self.born = time.time()
+        self.error = ""
+        self.busy = False
+        argv = [AGY, "--input-format", "stream-json", "--output-format", "stream-json",
+                "-p=", "--model", model] + list(extra)
+        self.argv = argv
+        try:
+            self.proc = subprocess.Popen(
+                argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, bufsize=1, start_new_session=True,
+                env=_agy_env())
+        except Exception as e:  # noqa: BLE001
+            self.error = f"spawn failed: {e}"
+            self.alive = False
+            self.ready.set()
+            return
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        try:
+            for line in self.proc.stdout:
+                line = (line or "").strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if (ev.get("event") or ev.get("type")) == "init":
+                    self.ready.set()
+                self.q.put(ev)
+        except Exception as e:  # noqa: BLE001
+            self.error = self.error or str(e)
+        finally:
+            self.alive = False
+            try:
+                self.q.put(None)
+            except Exception:
+                pass
+
+    def expired(self) -> bool:
+        return (time.time() - self.born) > TTL
+
+    def kill(self) -> None:
+        self.alive = False
+        try:
+            self.proc.kill()
+        except Exception:
+            pass
+
+    def turn(self, prompt: str, timeout: float) -> dict:
+        """喂一轮，返回 {ok,text,first_ms,ms,conv,error}。"""
+        t0 = time.time()
+        first = None
+        parts: list[str] = []
+        payload = json.dumps({"event": "user", "message": {"role": "user",
+                                                           "content": [{"type": "text", "text": prompt}]}},
+                             ensure_ascii=False)
+        try:
+            self.proc.stdin.write(payload + "\n")
+            self.proc.stdin.flush()
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "text": "", "error": f"write failed: {e}", "ms": 0}
+        deadline = time.time() + (timeout if timeout and timeout > 0 else 600)
+        last_ev = time.time()
+        conv = None
+        error = None
+        while True:
+            remain = deadline - time.time()
+            if remain <= 0:
+                error = f"timeout after {int(timeout)}s"
+                break
+            try:
+                ev = self.q.get(timeout=min(remain, 5.0))
+            except queue.Empty:
+                if not self.alive:
+                    error = self.error or "process exited"
+                    break
+                if (time.time() - last_ev) > IDLE_ABORT:
+                    error = f"idle {IDLE_ABORT:.0f}s without events"
+                    break
+                continue
+            last_ev = time.time()
+            if ev is None:
+                error = self.error or "process exited"
+                break
+            kind = ev.get("event") or ev.get("type") or ""
+            if kind == "init":
+                conv = ev.get("conversation_id") or (ev.get("init") or {}).get("conversation_id") or conv
+            elif kind == "step_update":
+                su = ev.get("step_update") or {}
+                if (su.get("step_type") or "") == "agent_response" and su.get("text_delta"):
+                    if first is None:
+                        first = int((time.time() - t0) * 1000)
+                    parts.append(su["text_delta"])
+            elif kind == "result":
+                res = ev.get("result") or {}
+                conv = res.get("conversation_id") or conv
+                if not parts and isinstance(res.get("response"), str):
+                    parts.append(res["response"])
+                if res.get("status") and res["status"] != "SUCCESS":
+                    error = error or f"status={res['status']}"
+                break
+        text = "".join(parts).strip()
+        return {"ok": error is None, "text": text, "error": error, "conv": conv,
+                "first_ms": first, "ms": int((time.time() - t0) * 1000)}
+
+
+class Pool:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.pool: dict[str, list[WarmProc]] = {}
+        self.pending: dict[str, int] = {}
+        self.last_used: list[str] = []
+        self.busy = 0
+        self.last_req = time.time()
+
+    @staticmethod
+    def key(model: str, cwd: str, extra: list[str]) -> str:
+        return f"{model}|{cwd}|{' '.join(extra)}"
+
+    def _touch(self, key: str) -> None:
+        if key in self.last_used:
+            self.last_used.remove(key)
+        self.last_used.append(key)
+
+    def take(self, key: str) -> WarmProc | None:
+        dead = []
+        got = None
+        with self.lock:
+            lst = self.pool.get(key) or []
+            while lst:
+                w = lst.pop()
+                if w.ready.is_set() and w.alive and not w.expired() and not w.busy:
+                    got = w
+                    break
+                dead.append(w)
+            if got is not None:
+                got.busy = True
+                self._touch(key)
+        for w in dead:
+            w.kill()
+        return got
+
+    def spawn_ready(self, key: str, model: str, cwd: str, extra: list[str]) -> WarmProc:
+        w = WarmProc(model, cwd, extra)
+        if not w.ready.wait(INIT_WAIT):
+            w.kill()
+            return w
+        return w
+
+    def _evict_locked(self) -> None:
+        total = sum(len(v) for v in self.pool.values())
+        while total > MAX_IDLE_TOTAL and len(self.pool) > 1:
+            oldest = next((t for t in self.last_used if t in self.pool), None)
+            if oldest is None:
+                break
+            for w in self.pool.pop(oldest, []):
+                w.kill()
+            self.last_used.remove(oldest)
+            total = sum(len(v) for v in self.pool.values())
+        while len(self.pool) > MAX_KEYS:
+            oldest = next((t for t in self.last_used if t in self.pool), None)
+            if oldest is None:
+                return
+            for w in self.pool.pop(oldest, []):
+                w.kill()
+            self.last_used.remove(oldest)
+
+    def refill(self, key: str, model: str, cwd: str, extra: list[str]) -> None:
+        """后台补一个就绪进程（异步）。"""
+        def work() -> None:
+            with self.lock:
+                cur = [w for w in (self.pool.get(key) or []) if w.alive]
+                if len(cur) >= KEEP or self.pending.get(key):
+                    return
+                self.pending[key] = 1  # 占位，避免并发补位
+            try:
+                try:
+                    if mem_avail_mb() < MIN_AVAIL_MB:
+                        return
+                except Exception:
+                    pass
+                w = WarmProc(model, cwd, extra)
+                if not w.ready.wait(INIT_WAIT):
+                    w.kill()
+                    return
+                with self.lock:
+                    cur = [x for x in (self.pool.get(key) or []) if x.alive]
+                    if len(cur) >= KEEP:
+                        w.kill()
+                        return
+                    self.pool.setdefault(key, []).append(w)
+                    self._touch(key)
+                    self._evict_locked()
+                log(f"refill ok key={key} rss={round(mem_avail_mb())}MB_avail")
+            finally:
+                with self.lock:
+                    self.pending.pop(key, None)
+        threading.Thread(target=work, daemon=True).start()
+
+    def drop(self, key: str, w: WarmProc) -> None:
+        w.kill()
+        with self.lock:
+            lst = self.pool.get(key) or []
+            if w in lst:
+                lst.remove(w)
+
+    def status(self) -> dict:
+        with self.lock:
+            return {"pool": [{"key": k, "idle": sum(1 for w in v if w.alive), "ready": sum(1 for w in v if w.ready.is_set())}
+                             for k, v in self.pool.items()],
+                    "busy": self.busy, "keys": list(self.pool)}
+
+    def reaper(self) -> None:
+        while True:
+            time.sleep(30)
+            now = time.time()
+            with self.lock:
+                for k in list(self.pool):
+                    keep = [w for w in self.pool[k] if not w.expired() and w.alive]
+                    for w in self.pool[k]:
+                        if w not in keep:
+                            w.kill()
+                    if keep:
+                        self.pool[k] = keep
+                    else:
+                        self.pool.pop(k, None)
+                        if k in self.last_used:
+                            self.last_used.remove(k)
+            if now - self.last_req > IDLE_EXIT and self.busy == 0:
+                log(f"idle exit after {int(now - self.last_req)}s")
+                os._exit(0)
+
+
+POOL = Pool()
+
+
+def handle(req: dict) -> dict:
+    op = req.get("op") or "run"
+    if op == "status":
+        d = POOL.status()
+        rss = 0
+        for v in POOL.pool.values():
+            for w in v:
+                try:
+                    with open(f"/proc/{w.proc.pid}/status") as f:
+                        for line in f:
+                            if line.startswith("VmRSS:"):
+                                rss += int(line.split()[1]) // 1024
+                                break
+                except Exception:
+                    pass
+        d["rss_mb"] = rss
+        return d
+    if op == "stop":
+        threading.Thread(target=lambda: (time.sleep(0.2), os._exit(0)), daemon=True).start()
+        return {"ok": True, "stopping": True}
+    model = req.get("model") or "gemini-4-hydrogen-medium"
+    cwd = req.get("cwd") or os.getcwd()
+    prompt = req.get("prompt") or ""
+    timeout = float(req.get("timeout") or 600)
+    extra = [str(x) for x in (req.get("args") or [])]
+    if not os.path.isdir(cwd):
+        return {"ok": False, "error": f"cwd not found: {cwd}"}
+    key = POOL.key(model, cwd, extra)
+    t0 = time.time()
+    POOL.last_req = time.time()
+    with POOL.lock:
+        POOL.busy += 1
+    try:
+        w = POOL.take(key)
+        init_ms = 0
+        if w is None:
+            w = POOL.spawn_ready(key, model, cwd, extra)
+            init_ms = int((time.time() - t0) * 1000)
+            if not w.alive or not w.ready.is_set() or w.error:
+                return {"ok": False, "error": w.error or "warm spawn failed", "init_ms": init_ms}
+            w.busy = True
+        r = w.turn(prompt, timeout)
+        r.update({"warm": init_ms == 0, "init_ms": init_ms, "model": model, "cwd": cwd,
+                  "wall_ms": int((time.time() - t0) * 1000)})
+        POOL.drop(key, w)
+        POOL.refill(key, model, cwd, extra)
+        log(f"run key={key} warm={int(r['warm'])} init={init_ms}ms first={r.get('first_ms')}ms "
+            f"total={r.get('ms')}ms chars={len(r.get('text') or '')} ok={int(bool(r.get('ok')))}")
+        return r
+    finally:
+        with POOL.lock:
+            POOL.busy -= 1
+
+
+def serve() -> None:
+    path = sock_path()
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    os.chmod(path, 0o600)
+    srv.listen(32)
+    log(f"listen {path} keep={KEEP} max_keys={MAX_KEYS} ttl={int(TTL)}")
+    threading.Thread(target=POOL.reaper, daemon=True).start()
+    # 启动即按当前目录预热一个（dispatch 从项目目录拉起时，第一条请求就能命中）
+    POOL.refill(POOL.key("gemini-4-hydrogen-medium", os.getcwd(), []), "gemini-4-hydrogen-medium", os.getcwd(), [])
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=serve_conn, args=(conn,), daemon=True).start()
+
+
+def serve_conn(conn: socket.socket) -> None:
+    try:
+        conn.settimeout(None)
+        buf = b""
+        while b"\n" not in buf:
+            chunk = conn.recv(65536)
+            if not chunk:
+                return
+            buf += chunk
+        req = json.loads(buf.split(b"\n", 1)[0] or b"{}")
+        resp = handle(req)
+        conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode())
+    except Exception as e:  # noqa: BLE001
+        try:
+            conn.sendall((json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}) + "\n").encode())
+        except Exception:
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def client(req: dict, timeout: float = 10) -> dict | None:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(sock_path())
+        s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        return json.loads(buf.split(b"\n", 1)[0]) if buf else None
+    except (FileNotFoundError, ConnectionRefusedError, socket.timeout, OSError):
+        return None
+    finally:
+        s.close()
+
+
+def start_bg() -> bool:
+    if client({"op": "status"}, 1.0) is not None:
+        return True
+    os.makedirs(STATE, exist_ok=True)
+    subprocess.Popen([sys.executable, os.path.abspath(__file__)], cwd=os.getcwd(),
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True, env=os.environ.copy())
+    for _ in range(40):
+        time.sleep(0.1)
+        if client({"op": "status"}, 0.5) is not None:
+            return True
+    return False
+
+
+if __name__ == "__main__":
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "--start":
+        print("started" if start_bg() else "failed")
+        sys.exit(0 if client({"op": "status"} , 2) is not None else 1)
+    if arg == "--status":
+        print(json.dumps(client({"op": "status"}, 3) or {"error": "daemon not running"},
+                         ensure_ascii=False, indent=2))
+        sys.exit(0)
+    if arg == "--stop":
+        print(json.dumps(client({"op": "stop"}, 3) or {"error": "daemon not running"}))
+        sys.exit(0)
+    serve()

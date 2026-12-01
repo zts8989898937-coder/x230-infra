@@ -7,14 +7,9 @@
   const api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api;
   else {
+    // Keep xterm focused by default so the shell receives every keystroke.
     root.WTInlinePrediction = api;
-    let attempts = 0;
-    const timer = root.setInterval(() => {
-      if (root.term && root.term.element) {
-        root.clearInterval(timer);
-        if (!root.__wtInlinePredictor) root.__wtInlinePredictor = api.attach(root);
-      } else if (++attempts > 300) root.clearInterval(timer);
-    }, 50);
+    api.installXtermInputPatch(root);
   }
 })(typeof window === 'object' ? window : globalThis, function () {
   'use strict';
@@ -306,7 +301,7 @@
     }
 
     function detectEditableContext() {
-      const socket = win.__wtTerminalSocket;
+      const socket = win.__wtSocket || win.__wtTerminalSocket;
       if (!socket || socket.readyState !== win.WebSocket.OPEN) return { ok: false, reason: '连接未就绪' };
       if (term.options.disableStdin) return { ok: false, reason: '终端禁止输入' };
       if (editorTitle) return { ok: false, reason: '编辑器' };
@@ -318,6 +313,10 @@
       if (!s) return { ok: false, reason: '无终端行' };
 
       const footer = b.getLine(b.baseY + term.rows - 1)?.translateToString(true) || '';
+      const header = b.getLine(b.baseY)?.translateToString(true) || '';
+      if (/\[\d+\/\d+\]\s*$/.test(header) || /\[\d+\/\d+\]\s*$/.test(footer) || /\(jump (?:forward|backward)\)/i.test(footer)) {
+        return { ok: false, reason: 'tmux 复制模式' };
+      }
       if (PAGER_FOOTER_RE.test(footer)) return { ok: false, reason: '全屏编辑器' };
 
       const prefix = s.cells.slice(0, s.x).join('');
@@ -481,9 +480,10 @@
         // clear only if terminal switched to password/fullscreen/disconnected.
         if (editor.value.length > 0 && ['疑似密码提示', '连接未就绪', '全屏编辑器', '编辑器', '终端禁止输入'].includes(ctx.reason)) {
           hideEditor(true);
-        } else if (editor.value.length === 0) {
+        } else if (editor.value.length === 0 || ctx.reason === 'tmux 复制模式') {
           hideEditor(false);
         }
+        if (!isVisible() && doc.activeElement === editor) focusHelper();
         return;
       }
 
@@ -763,7 +763,7 @@
     }
 
     const timer = win.setInterval(() => {
-      if (!isVisible() && isTermTreeFocused() && suppressedRow === -1) sync(false);
+      if (isVisible() || (isTermTreeFocused() && suppressedRow === -1)) sync(false);
     }, 150);
 
     return {
@@ -779,6 +779,29 @@
       get enabled() { return enabled; },
       get pendingText() { return isVisible() ? editor.value : ''; },
       get pausedReason() { return reason; },
+      insertText(text) {
+        if (!isVisible() || !detectEditableContext().ok) return false;
+        const start = Number.isInteger(editor.selectionStart) ? editor.selectionStart : editor.value.length;
+        const end = Number.isInteger(editor.selectionEnd) ? editor.selectionEnd : start;
+        const value = String(text).replace(/\r\n?/g, '\n');
+        editor.value = editor.value.slice(0, start) + value + editor.value.slice(end);
+        editor.selectionStart = editor.selectionEnd = start + value.length;
+        scheduleSync(true);
+        return true;
+      },
+      handleRawKey(data) {
+        if (!isVisible() || !detectEditableContext().ok || composing) return false;
+        if (data === '\r' || data === '\n') {
+          submitDraft();
+          return true;
+        }
+        if (data === '\x03' && editor.value.length) {
+          editor.value = '';
+          scheduleSync(true);
+          return true;
+        }
+        return false;
+      },
       submitText(text) { submitPayload(String(text || '').replace(/\r\n?/g, '\n'), false); },
       sendRaw(data) { sendRaw(String(data || '')); },
       dispose() {
@@ -796,5 +819,226 @@
     };
   }
 
-  return { PredictionCore, cellWidth, snapshot, attach };
+  function patchXtermInput(win, term) {
+    const t = term || (win && win.term);
+    const core = t && t._core;
+    const ch = core && core._compositionHelper;
+    const ta = core && core.textarea;
+    const coreService = (core && core.coreService) || (ch && ch._coreService);
+    if (!core || !ch || !ta || !coreService) return false;
+    if (core.__wtInputPatched) return true;
+    core.__wtInputPatched = true;
+
+    const now = () => (win && win.performance && typeof win.performance.now === 'function')
+      ? win.performance.now()
+      : Date.now();
+    const setTimer = (fn, ms) => (win && typeof win.setTimeout === 'function')
+      ? win.setTimeout(fn, ms)
+      : setTimeout(fn, ms);
+
+    let handledSeq = 0;
+    let lastCommitText = '';
+    let lastCommitAt = 0;
+    let lastCompositionEndData = null;
+
+    const clearTextarea = () => {
+      if (ta.value) ta.value = '';
+    };
+
+    if (typeof ta.addEventListener === 'function') {
+      ta.addEventListener('compositionend', e => {
+        lastCompositionEndData = (e && typeof e.data === 'string') ? e.data : null;
+      }, true);
+    }
+
+    const flushPendingComposition = () => {
+      if (!ch._isSendingComposition) return;
+      ch._isSendingComposition = false;
+      const start = (ch._compositionPosition ? ch._compositionPosition.start : 0) +
+        (ch._dataAlreadySent ? ch._dataAlreadySent.length : 0);
+      let text = '';
+      if (typeof lastCompositionEndData === 'string') {
+        text = lastCompositionEndData;
+        lastCompositionEndData = null;
+      } else {
+        text = ta.value.substring(start);
+      }
+      clearTextarea();
+      if (ch._compositionPosition) {
+        ch._compositionPosition.start = 0;
+        ch._compositionPosition.end = 0;
+      }
+      ch._dataAlreadySent = '';
+      if (text.length > 0) {
+        handledSeq++;
+        lastCommitText = text;
+        lastCommitAt = now();
+        coreService.triggerDataEvent(text, true);
+      }
+    };
+
+    const origKeyPress = typeof core._keyPress === 'function' ? core._keyPress.bind(core) : null;
+    if (origKeyPress) {
+      core._keyPress = function (e) {
+        if (ch._isComposing || ch._isSendingComposition || (e && e.isComposing)) return false;
+        const ret = origKeyPress(e);
+        if (core._keyPressHandled) {
+          handledSeq++;
+          if (e && typeof e.preventDefault === 'function') e.preventDefault();
+          clearTextarea();
+        }
+        return ret;
+      };
+    }
+
+    const origInputEvent = typeof core._inputEvent === 'function' ? core._inputEvent.bind(core) : null;
+    if (origInputEvent) {
+      core._inputEvent = function (e) {
+        if (!e) return false;
+        if (ch._isComposing || ch._isSendingComposition || e.isComposing) {
+          return false;
+        }
+        if (e.inputType === 'insertText' && lastCommitText && e.data === lastCommitText && (now() - lastCommitAt) < 80) {
+          lastCommitText = '';
+          lastCommitAt = 0;
+          clearTextarea();
+          if (typeof core.cancel === 'function') core.cancel(e);
+          return true;
+        }
+        const handled = origInputEvent(e);
+        if (handled) {
+          handledSeq++;
+          clearTextarea();
+        }
+        return handled;
+      };
+    }
+
+    const origCompStart = ch.compositionstart.bind(ch);
+    ch.compositionstart = function () {
+      if (ch._isSendingComposition) flushPendingComposition();
+      lastCommitText = '';
+      lastCommitAt = 0;
+      lastCompositionEndData = null;
+      clearTextarea();
+      return origCompStart();
+    };
+
+    ch.keydown = function (e) {
+      const code = e ? e.keyCode : 0;
+      const isImeKey = !!(e && (code === 229 || e.isComposing || e.key === 'Process'));
+      if (ch._isComposing || ch._isSendingComposition) {
+        if (isImeKey) return false;
+        if (code === 16 || code === 17 || code === 18 || code === 91 || code === 93 || code === 224) return false;
+        ch._finalizeComposition(false);
+      }
+      if (isImeKey) {
+        if (code === 229 || (e && e.key === 'Process')) {
+          ch._handleAnyTextareaChanges();
+        }
+        return false;
+      }
+      return true;
+    };
+
+    ch._finalizeComposition = function (waitForPropagation) {
+      if (ch._compositionView && ch._compositionView.classList) {
+        ch._compositionView.classList.remove('active');
+      }
+      ch._isComposing = false;
+      if (waitForPropagation) {
+        const compositionPosition = {
+          start: ch._compositionPosition ? ch._compositionPosition.start : 0,
+          end: ch._compositionPosition ? ch._compositionPosition.end : 0
+        };
+        ch._isSendingComposition = true;
+        setTimer(() => {
+          if (!ch._isSendingComposition) return;
+          ch._isSendingComposition = false;
+          let data;
+          if (typeof lastCompositionEndData === 'string') {
+            data = lastCompositionEndData;
+            lastCompositionEndData = null;
+          } else {
+            const start = compositionPosition.start + (ch._dataAlreadySent ? ch._dataAlreadySent.length : 0);
+            data = ch._isComposing
+              ? ta.value.substring(start, compositionPosition.end)
+              : ta.value.substring(start);
+          }
+          if (!ch._isComposing) {
+            clearTextarea();
+            if (ch._compositionPosition) {
+              ch._compositionPosition.start = 0;
+              ch._compositionPosition.end = 0;
+            }
+          }
+          ch._dataAlreadySent = '';
+          if (data.length > 0) {
+            handledSeq++;
+            lastCommitText = data;
+            lastCommitAt = now();
+            coreService.triggerDataEvent(data, true);
+          }
+        }, 0);
+      } else {
+        ch._isSendingComposition = false;
+        const start = ch._compositionPosition ? ch._compositionPosition.start : 0;
+        const end = ch._compositionPosition ? ch._compositionPosition.end : ta.value.length;
+        const data = ta.value.substring(start, end);
+        clearTextarea();
+        if (ch._compositionPosition) {
+          ch._compositionPosition.start = 0;
+          ch._compositionPosition.end = 0;
+        }
+        ch._dataAlreadySent = '';
+        lastCompositionEndData = null;
+        if (data.length > 0) {
+          handledSeq++;
+          lastCommitText = data;
+          lastCommitAt = now();
+          coreService.triggerDataEvent(data, true);
+        }
+      }
+    };
+
+    ch._handleAnyTextareaChanges = function () {
+      const seqBefore = handledSeq;
+      const oldValue = ta.value;
+      setTimer(() => {
+        if (ch._isComposing || ch._isSendingComposition || handledSeq !== seqBefore) return;
+        const newValue = ta.value;
+        if (newValue === oldValue) return;
+        let diff = '';
+        if (newValue.startsWith(oldValue)) {
+          diff = newValue.slice(oldValue.length);
+        } else if (newValue.length < oldValue.length) {
+          diff = '\x7f';
+        } else {
+          diff = newValue;
+        }
+        ch._dataAlreadySent = diff;
+        clearTextarea();
+        if (diff.length > 0) {
+          handledSeq++;
+          coreService.triggerDataEvent(diff, true);
+        }
+      }, 0);
+    };
+
+    return true;
+  }
+
+  function installXtermInputPatch(win) {
+    if (!win || typeof win.setInterval !== 'function') return;
+    if (patchXtermInput(win, win.term)) return;
+    let tries = 0;
+    const timer = win.setInterval(() => {
+      tries++;
+      if (patchXtermInput(win, win.term) || tries >= 300) {
+        if (typeof win.clearInterval === 'function') win.clearInterval(timer);
+      }
+    }, 50);
+  }
+
+  return { PredictionCore, cellWidth, snapshot, attach, patchXtermInput, installXtermInputPatch };
 });

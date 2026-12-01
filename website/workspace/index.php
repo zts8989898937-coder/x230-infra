@@ -102,135 +102,163 @@ if (!$preview && !sf_ws_authorized()) {
     exit;
 }
 
-
 $codeUrl = (string) ($secret['code_url'] ?? 'https://agent.example.com/code/');
+$codeQuery = (string) (parse_url($codeUrl, PHP_URL_QUERY) ?? '');
+$codeLanUrl = 'https://192.0.2.30:8444/code/' . ($codeQuery !== '' ? '?' . $codeQuery : '');
 $lan = 'http://192.0.2.30';
 
-// 增删就改这里：一间舱 = 一组，一行 = 一个入口。id 要和 bay.svg 里的 data-zone 对上。
+// 增删就改这里：一间舱 = 一组，一行 = 一个入口。id 要和星轨节点对应。
 $groups = [
     [
         'id' => 'core', 'num' => '01', 'cn' => '屏幕', 'en' => 'CORE',
         'items' => [
-            ['label' => 'DSH / 会话工作台', 'sub' => 'DEEPSEEK HARNESS', 'href' => 'https://agent.example.com/', 'tag' => 'MAIN'],
-            ['label' => 'VS Code / 远程编辑器', 'sub' => 'CODE SERVE-WEB', 'href' => $codeUrl, 'tag' => 'IDE'],
-            ['label' => 'X230 终端 / 局域网', 'sub' => '192.0.2.30:3902 · webterm', 'href' => 'http://192.0.2.30:3902/', 'tag' => 'LAN'],
-            ['label' => 'Gitea / 代码', 'sub' => 'git', 'href' => sprintf('https://%s.demo.example.com/', 'git'), 'tag' => 'PUBLIC'],
+            ['id' => 'dsh', 'primary' => true, 'label' => 'DSH / 会话工作台', 'sub' => 'agent.example.com', 'href' => 'https://agent.example.com/', 'lan_href' => $lan . ':3082/', 'lan_sub' => '192.0.2.30:3082', 'tag' => 'MAIN'],
+            ['id' => 'vscode', 'primary' => true, 'label' => 'VS Code / 远程编辑器', 'sub' => 'code serve-web', 'href' => $codeUrl, 'lan_href' => $codeLanUrl, 'lan_sub' => '192.0.2.30:8444', 'tag' => 'IDE'],
+            ['id' => 'webterm', 'primary' => true, 'label' => 'X230 终端 / 命令行', 'sub' => 'term · 折叠对话', 'href' => sprintf('https://%s.demo.example.com/', 'term'), 'lan_href' => $lan . ':3902/', 'lan_sub' => '192.0.2.30:3902', 'tag' => 'PUBLIC'],
+            ['id' => 'gitea', 'label' => 'Gitea / 代码仓库', 'sub' => 'git', 'href' => sprintf('https://%s.demo.example.com/', 'git'), 'lan_href' => $lan . ':3895/', 'lan_sub' => '192.0.2.30:3895', 'tag' => 'PUBLIC'],
             ['label' => 'GitHub / 代码', 'sub' => 'zts8989898937-coder', 'href' => 'https://github.com/zts8989898937-coder?tab=repositories', 'tag' => 'CLOUD'],
-            ['label' => 'JupyterLab / 计算', 'sub' => 'jupyter', 'href' => sprintf('https://%s.demo.example.com/', 'jupyter'), 'tag' => 'GATE'],
-            ['label' => 'BLOG / 专属写作台', 'sub' => 'MUSIC & ALGO WRITER', 'href' => '/workspace/write/', 'tag' => 'MAIN'],
-            ['label' => 'BLOG / 后台', 'sub' => 'WORDPRESS', 'href' => 'https://stillfloating.top/wp-admin/', 'tag' => 'PUBLIC'],
+            ['id' => 'jupyter', 'label' => 'JupyterLab / 交互计算', 'sub' => 'jupyter', 'href' => sprintf('https://%s.demo.example.com/', 'jupyter'), 'lan_href' => $lan . ':3888/', 'lan_sub' => '192.0.2.30:3888', 'tag' => 'GATE'],
+            ['label' => '专属写作台 / 音乐与算法', 'sub' => '/workspace/write/', 'href' => '/workspace/write/', 'tag' => 'MAIN'],
+            ['label' => '博客后台 / WordPress', 'sub' => 'stillfloating.top/wp-admin', 'href' => 'https://stillfloating.top/wp-admin/', 'tag' => 'PUBLIC'],
         ],
     ],
     [
         'id' => 'file', 'num' => '02', 'cn' => '硬盘', 'en' => 'FILE',
         'items' => [
-            ['label' => 'File Browser / 文件', 'sub' => 'files', 'href' => sprintf('https://%s.demo.example.com/', 'files'), 'tag' => 'PUBLIC'],
-            ['label' => 'Alist / 网盘', 'sub' => 'alist', 'href' => sprintf('https://%s.demo.example.com/', 'alist'), 'tag' => 'PUBLIC'],
-            ['label' => 'Stirling PDF / 文档', 'sub' => 'pdf', 'href' => sprintf('https://%s.demo.example.com/', 'pdf'), 'tag' => 'GATE'],
-            ['label' => 'Google Drive / 云盘', 'sub' => '5 TB', 'href' => 'https://drive.google.com/drive/my-drive', 'tag' => 'CLOUD'],
+            ['id' => 'files', 'primary' => true, 'label' => 'FileBrowser Quantum / 文件管理', 'sub' => 'files', 'href' => sprintf('https://%s.demo.example.com/', 'files'), 'lan_href' => $lan . ':3889/', 'lan_sub' => '192.0.2.30:3889', 'tag' => 'PUBLIC'],
+            ['id' => 'alist', 'primary' => true, 'label' => 'OpenList / 多源网盘', 'sub' => 'alist', 'href' => sprintf('https://%s.demo.example.com/', 'alist'), 'lan_href' => $lan . ':3890/', 'lan_sub' => '192.0.2.30:3890', 'tag' => 'PUBLIC'],
+            ['label' => 'copyparty / 全能文件服务', 'sub' => '192.0.2.30:3906 · 断点续传/WebDAV', 'href' => $lan . ':3906/', 'tag' => 'LAN'],
+            ['id' => 'pdf', 'label' => 'Stirling PDF / 文档工具', 'sub' => 'pdf', 'href' => sprintf('https://%s.demo.example.com/', 'pdf'), 'lan_href' => $lan . ':3891/', 'lan_sub' => '192.0.2.30:3891', 'tag' => 'GATE'],
+            ['label' => 'Google Drive / 主云盘', 'sub' => '30 TB Ultra · 工作产出', 'href' => 'https://drive.google.com/', 'tag' => 'CLOUD'],
         ],
     ],
     [
         'id' => 'note', 'num' => '03', 'cn' => '键盘', 'en' => 'NOTE',
         'items' => [
-            ['label' => 'Memos / 备忘', 'sub' => 'memos', 'href' => sprintf('https://%s.demo.example.com/', 'memos'), 'tag' => 'PUBLIC'],
-            ['label' => 'Excalidraw / 白板', 'sub' => 'board', 'href' => sprintf('https://%s.demo.example.com/', 'board'), 'tag' => 'GATE'],
-            ['label' => 'draw.io / 图表', 'sub' => 'draw', 'href' => sprintf('https://%s.demo.example.com/', 'draw'), 'tag' => 'GATE'],
+            ['id' => 'memos', 'primary' => true, 'label' => 'Memos / 轻量备忘', 'sub' => 'memos', 'href' => sprintf('https://%s.demo.example.com/', 'memos'), 'lan_href' => $lan . ':3892/', 'lan_sub' => '192.0.2.30:3892', 'tag' => 'PUBLIC'],
+            ['id' => 'board', 'label' => 'Excalidraw / 手绘白板', 'sub' => 'board', 'href' => sprintf('https://%s.demo.example.com/', 'board'), 'lan_href' => $lan . ':3898/', 'lan_sub' => '192.0.2.30:3898', 'tag' => 'GATE'],
+            ['id' => 'draw', 'label' => 'draw.io / 架构图表', 'sub' => 'draw', 'href' => sprintf('https://%s.demo.example.com/', 'draw'), 'lan_href' => $lan . ':3900/', 'lan_sub' => '192.0.2.30:3900', 'tag' => 'GATE'],
         ],
     ],
     [
-        'id' => 'feed', 'num' => '04', 'cn' => '读听看', 'en' => 'FEED',
+        'id' => 'feed', 'num' => '04', 'cn' => '音乐影视', 'en' => 'FEED',
         'items' => [
-            ['label' => 'Miniflux / 订阅', 'sub' => 'rss', 'href' => sprintf('https://%s.demo.example.com/', 'rss'), 'tag' => 'PUBLIC'],
-            ['label' => 'Navidrome / 音乐', 'sub' => 'music', 'href' => sprintf('https://%s.demo.example.com/', 'music'), 'tag' => 'PUBLIC'],
-            ['label' => 'Jellyfin / 影音', 'sub' => 'video', 'href' => sprintf('https://%s.demo.example.com/', 'video'), 'tag' => 'PUBLIC'],
+            ['id' => 'music', 'primary' => true, 'label' => 'Navidrome / 音乐库', 'sub' => 'music', 'href' => sprintf('https://%s.demo.example.com/', 'music'), 'lan_href' => $lan . ':3896/', 'lan_sub' => '192.0.2.30:3896', 'tag' => 'PUBLIC'],
+            ['id' => 'rss', 'label' => 'Miniflux / RSS 订阅', 'sub' => 'rss', 'href' => sprintf('https://%s.demo.example.com/', 'rss'), 'lan_href' => $lan . ':3894/', 'lan_sub' => '192.0.2.30:3894', 'tag' => 'PUBLIC'],
+            ['id' => 'video', 'label' => 'Jellyfin / 影音库', 'sub' => 'video', 'href' => sprintf('https://%s.demo.example.com/', 'video'), 'lan_href' => $lan . ':3897/', 'lan_sub' => '192.0.2.30:3897', 'tag' => 'PUBLIC'],
         ],
     ],
     [
         'id' => 'watch', 'num' => '05', 'cn' => '风扇', 'en' => 'WATCH',
         'items' => [
-            ['label' => 'Uptime Kuma / 监控', 'sub' => 'kuma', 'href' => sprintf('https://%s.demo.example.com/', 'kuma'), 'tag' => 'PUBLIC'],
-            ['label' => 'X230 状态 / 看板', 'sub' => ':3081', 'href' => $lan . ':3081/', 'tag' => 'LAN'],
-            ['label' => 'Netdata / 指标', 'sub' => ':19999', 'href' => $lan . ':19999/', 'tag' => 'LAN'],
+            ['id' => 'kuma', 'primary' => true, 'label' => 'Uptime Kuma / 服务监控', 'sub' => 'kuma', 'href' => sprintf('https://%s.demo.example.com/', 'kuma'), 'lan_href' => $lan . ':3893/', 'lan_sub' => '192.0.2.30:3893', 'tag' => 'PUBLIC'],
+            ['label' => 'Dozzle / 容器实时日志', 'sub' => '192.0.2.30:3907 · Docker Logs', 'href' => $lan . ':3907/', 'tag' => 'LAN'],
+            ['label' => 'Beszel / 多机监控', 'sub' => '192.0.2.30:3905 · Docker/VPS', 'href' => $lan . ':3905/', 'tag' => 'LAN'],
+            ['label' => 'X230 状态 / 本机看板', 'sub' => '192.0.2.30:3081', 'href' => $lan . ':3081/', 'tag' => 'LAN'],
+            ['label' => 'Netdata / 实时指标', 'sub' => '192.0.2.30:19999', 'href' => $lan . ':19999/', 'tag' => 'LAN'],
         ],
     ],
     [
         'id' => 'home', 'num' => '00', 'cn' => '老家', 'en' => 'REMOTE',
         'items' => [
-            ['label' => '香港服务器', 'sub' => '192.0.2.10', 'href' => 'https://stillfloating.top/', 'tag' => 'PUBLIC'],
-            ['label' => '备份 / 快照', 'sub' => '05-备份归档', 'href' => 'https://drive.google.com/drive/my-drive', 'tag' => 'CLOUD'],
+            ['label' => '香港服务器 / 主站节点', 'primary' => true, 'sub' => '192.0.2.11 · stillfloating.top', 'href' => 'https://stillfloating.top/', 'tag' => 'PUBLIC'],
+            ['label' => '备份快照 / 云端归档', 'sub' => '05-备份归档 · Ultra', 'href' => 'https://drive.google.com/', 'tag' => 'CLOUD'],
         ],
     ],
 ];
 
 $panels = '';
-$orbitLabels = '';
 $orbitTags = '';
-$orbitIndex = '';
 $chips = '';
 
 foreach ($groups as $g) {
-    $rows = '';
-    $summaryNames = [];
+    $primaryRows = '';
+    $regularRows = '';
     foreach ($g['items'] as $it) {
         $tag = (string) ($it['tag'] ?? '');
         $tagCls = 'tag';
+        $dotKind = 'pub';
         if ($tag === 'LAN') {
             $tagCls .= ' tag-lan';
+            $dotKind = 'lan';
         } elseif ($tag === 'GATE') {
             $tagCls .= ' tag-gate';
+            $dotKind = 'gate';
         } elseif ($tag === 'PUBLIC') {
             $tagCls .= ' tag-pub';
+            $dotKind = 'pub';
+        } elseif ($tag === 'MAIN' || $tag === 'IDE') {
+            $tagCls .= ' tag-core';
+            $dotKind = 'pub';
         }
-        $search = strtolower($it['label'] . ' ' . $it['sub'] . ' ' . $it['href'] . ' ' . $tag . ' ' . $g['cn'] . ' ' . $g['en']);
-        $rows .= '<a class="item" href="' . sf_ws_e($it['href']) . '" target="_blank" rel="noopener" data-search="' . sf_ws_e($search) . '">'
-            . '<span class="it-label">' . sf_ws_e($it['label']) . '</span>'
-            . '<span class="it-sub">' . sf_ws_e($it['sub']) . '</span>'
-            . '<span class="' . $tagCls . '">' . sf_ws_e($tag) . '</span>'
-            . '<span class="it-arr" aria-hidden="true">↗</span>'
-            . '</a>';
-        $shortName = trim(explode('/', $it['label'])[0]);
-        if ($shortName !== '') {
-            $summaryNames[] = $shortName;
+        $lanHref = (string) ($it['lan_href'] ?? '');
+        $lanSub = (string) ($it['lan_sub'] ?? '');
+        $appId = (string) ($it['id'] ?? '');
+        $isPrimary = !empty($it['primary']);
+        $search = strtolower($it['label'] . ' ' . $it['sub'] . ' ' . $it['href'] . ' ' . $lanSub . ' ' . $lanHref . ' ' . $tag . ' ' . $g['cn'] . ' ' . $g['en']);
+
+        $parts = array_map('trim', explode('/', $it['label'], 2));
+        $titleMain = $parts[0] !== '' ? $parts[0] : $it['label'];
+        $titleRole = $parts[1] ?? '';
+        $titleHtml = $titleRole !== ''
+            ? '<span class="it-label">' . sf_ws_e($titleMain) . '<em class="it-role">' . sf_ws_e($titleRole) . '</em></span>'
+            : '<span class="it-label">' . sf_ws_e($it['label']) . '</span>';
+
+        $featCls = $isPrimary ? ' is-primary' : '';
+        $dotHtml = $isPrimary ? '' : '<span class="it-dot is-' . $dotKind . '" aria-hidden="true"></span>';
+
+        if ($lanHref !== '') {
+            $rowHtml = '<div class="item item-dual' . $featCls . '" data-app="' . sf_ws_e($appId) . '"'
+                . ' data-pub-href="' . sf_ws_e($it['href']) . '" data-lan-href="' . sf_ws_e($lanHref) . '"'
+                . ' data-pub-sub="' . sf_ws_e($it['sub']) . '" data-lan-sub="' . sf_ws_e($lanSub) . '"'
+                . ' data-pub-tag="' . sf_ws_e($tag) . '" data-pub-dot="' . $dotKind . '" data-search="' . sf_ws_e($search) . '">'
+                . '<a class="item-main" href="' . sf_ws_e($it['href']) . '" target="_blank" rel="noopener">'
+                . $dotHtml
+                . '<span class="it-text">' . $titleHtml . '<span class="it-sub">' . sf_ws_e($it['sub']) . '</span></span>'
+                . '<span class="it-right"><span class="' . $tagCls . '">' . sf_ws_e($tag) . '</span><span class="it-arr" aria-hidden="true">↗</span></span>'
+                . '</a>'
+                . '</div>';
+        } else {
+            $rowHtml = '<a class="item' . $featCls . '" href="' . sf_ws_e($it['href']) . '" target="_blank" rel="noopener" data-search="' . sf_ws_e($search) . '">'
+                . $dotHtml
+                . '<span class="it-text">' . $titleHtml . '<span class="it-sub">' . sf_ws_e($it['sub']) . '</span></span>'
+                . '<span class="it-right"><span class="' . $tagCls . '">' . sf_ws_e($tag) . '</span><span class="it-arr" aria-hidden="true">↗</span></span>'
+                . '</a>';
+        }
+        if ($isPrimary) {
+            $primaryRows .= $rowHtml;
+        } else {
+            $regularRows .= $rowHtml;
         }
     }
 
-    $summaryLine = implode(' · ', array_slice($summaryNames, 0, 3)) . (count($summaryNames) > 3 ? '…' : '');
     $countStr = count($g['items']) . ' 项';
+    $bodyHtml = '';
+    if ($primaryRows !== '') {
+        $bodyHtml .= '<div class="items-featured" aria-label="' . sf_ws_e($g['cn'] . '常用入口') . '">' . $primaryRows . '</div>';
+    }
+    if ($regularRows !== '') {
+        $bodyHtml .= '<nav class="items" aria-label="' . sf_ws_e($g['cn']) . '">' . $regularRows . '</nav>';
+    }
 
     $panels .= '<section class="panel-sec" data-panel="' . sf_ws_e($g['id']) . '" data-num="' . sf_ws_e($g['num']) . '" data-en="' . sf_ws_e($g['en']) . '" data-count="' . count($g['items']) . '">'
-        . '<header class="ph"><span class="ph-num">' . sf_ws_e($g['num']) . '</span>'
-        . '<h2>' . sf_ws_e($g['cn']) . '</h2><span class="ph-en">' . sf_ws_e($g['en']) . '</span>'
+        . '<header class="ph">'
+        . '<div class="ph-main"><span class="ph-num">' . sf_ws_e($g['num']) . '</span>'
+        . '<h2>' . sf_ws_e($g['cn']) . '</h2>'
+        . '<span class="ph-en">' . sf_ws_e($g['en']) . '</span></div>'
         . '<span class="ph-count">' . sf_ws_e($countStr) . '</span></header>'
-        . '<nav class="items" aria-label="' . sf_ws_e($g['cn']) . '">' . $rows . '</nav></section>';
+        . $bodyHtml . '</section>';
 
-    $orbitLabels .= '<button type="button" class="horbit-label" data-zone="' . sf_ws_e($g['id']) . '">'
-        . '<span class="l1"><span class="zh">' . sf_ws_e($g['cn']) . '</span><span class="en">' . sf_ws_e($g['en']) . '</span></span>'
-        . '<span class="line">' . sf_ws_e($summaryLine) . '</span>'
-        . '<span class="n">' . sf_ws_e($countStr) . '</span>'
-        . '</button>';
-
-    $orbitTags .= '<button type="button" class="horbit-tag" data-zone="' . sf_ws_e($g['id']) . '" tabindex="-1" aria-hidden="true">'
-        . sf_ws_e($g['num'] . ' ' . $g['en'])
-        . '</button>';
-
-    $orbitIndex .= '<li data-zone="' . sf_ws_e($g['id']) . '">'
-        . '<button type="button" class="horbit-index-a">'
-        . '<span class="no">' . sf_ws_e($g['num']) . '</span>'
-        . '<span class="zh">' . sf_ws_e($g['cn']) . '</span>'
-        . '<span class="en">' . sf_ws_e($g['en']) . '</span>'
-        . '<span class="more"><span>'
-        . '<span class="line">' . sf_ws_e($summaryLine) . '</span>'
-        . '<span class="n">' . sf_ws_e($countStr) . '</span>'
-        . '</span></span>'
-        . '</button></li>';
+    $orbitTags .= '<button type="button" class="horbit-tag" data-zone="' . sf_ws_e($g['id'])
+        . '" aria-label="' . sf_ws_e($g['num'] . ' ' . $g['cn']) . '">'
+        . '<span class="orbit-num">' . sf_ws_e($g['num']) . '</span>'
+        . '<span class="orbit-en">' . sf_ws_e($g['cn']) . '</span></button>';
 
     $chips .= '<button class="ws-chip" type="button" data-jump="' . sf_ws_e($g['id']) . '">'
         . '<span>' . sf_ws_e($g['num']) . '</span>' . sf_ws_e($g['cn']) . '</button>';
 }
-$chips .= '<button class="ws-chip" type="button" data-jump="all"><span>↺</span>全部</button>';
+$chips .= '<button class="ws-chip" type="button" data-jump="all">全部</button>';
 $totalItems = array_sum(array_map(static function ($g) { return count($g['items']); }, $groups));
-$totalGroups = count($groups);
 ?>
 <!doctype html>
 <html lang="zh-CN">
@@ -238,224 +266,114 @@ $totalGroups = count($groups);
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
-<meta name="theme-color" content="#0a0a0c">
-<title>Workspace — Still Floating</title>
-<script>(function(){try{var t=localStorage.getItem('sf-ws-sky');if(t==='neptune'||t==='blackhole'||t==='betelgeuse')document.documentElement.setAttribute('data-theme',t);}catch(_){}})();</script>
-<link rel="stylesheet" href="/workspace/ws.css?v=15">
+<meta name="theme-color" content="#07080a">
+<title>工作区 — Still Floating</title>
+<link rel="stylesheet" href="/workspace/ws.css?v=33">
 </head>
 <body>
-<div id="boot" aria-hidden="true">
-  <svg class="boot-svg" viewBox="-44 -44 88 88">
-    <circle class="boot-ring" r="26"></circle>
-    <circle class="boot-arc" r="26" transform="rotate(-90)"></circle>
-    <circle class="boot-core" r="3"></circle>
-  </svg>
-</div>
-
-<canvas id="cosmos-canvas" aria-hidden="true"></canvas>
-<div class="cosmos-vignette" aria-hidden="true"></div>
-
 <header class="snav" id="snav">
   <div class="snav-bar">
     <div class="snav-id">
-      <a class="snav-name" href="/workspace/">Still Floating</a>
-      <button type="button" class="snav-sky" id="snav-sky-btn" aria-expanded="false" aria-controls="snav-sky-drawer" title="切换天象主题">
-        <svg class="sky-glyph" id="snav-sky-glyph" viewBox="0 0 16 16" aria-hidden="true">
-          <circle cx="8" cy="8" r="3.4"></circle>
-          <ellipse cx="8" cy="8" rx="7" ry="2.3" transform="rotate(-14 8 8)"></ellipse>
-        </svg>
-        <span id="snav-sky-name">土星</span>
-      </button>
+      <span class="snav-mark" aria-hidden="true"></span>
+      <a class="snav-name" href="/workspace/">STILL FLOATING</a>
+      <span class="snav-meta">WORKSPACE</span>
     </div>
 
-    <nav class="snav-row" id="snav-row" aria-label="工作区导航">
-      <span class="snav-dot" id="snav-dot" aria-hidden="true"></span>
-      <button type="button" id="snav-all-btn">全部舱</button>
-      <button type="button" id="snav-search-btn">筛选<span class="snav-kbd">⌘K</span></button>
-      <a href="/workspace/write/">写作</a>
-      <a class="snav-row-blog" href="https://stillfloating.top/?sf_blog=1">博客</a>
-      <a class="snav-row-home" href="/">入口</a>
-      <a href="/workspace/?out=1">锁上</a>
-      <button type="button" class="snav-fold-btn" id="snav-fold-btn" title="收起导航" aria-label="收起导航">×</button>
-    </nav>
-
-    <button type="button" class="snav-pin" id="snav-pin" title="展开导航" aria-label="展开导航"></button>
-  </div>
-
-  <div class="snav-more" id="snav-sky-drawer">
-    <ul class="sky-list">
-      <li>
-        <button type="button" class="sky-opt is-active" data-sky="saturn">
-          <span class="sky-opt-glyph"><svg class="sky-glyph" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3.4"></circle><ellipse cx="8" cy="8" rx="7" ry="2.3" transform="rotate(-14 8 8)"></ellipse></svg></span>
-          <span class="sky-opt-name">土星</span>
-          <span class="sky-opt-desc">以冰为环，周行不息</span>
-          <span class="sky-opt-en">SATURN</span>
-        </button>
-      </li>
-      <li>
-        <button type="button" class="sky-opt" data-sky="neptune">
-          <span class="sky-opt-glyph"><svg class="sky-glyph" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3.8"></circle><ellipse class="is-faint" cx="8" cy="8" rx="6.8" ry="2.1" transform="rotate(-14 8 8)"></ellipse></svg></span>
-          <span class="sky-opt-name">海王星</span>
-          <span class="sky-opt-desc">深海蓝环，静默远航</span>
-          <span class="sky-opt-en">NEPTUNE</span>
-        </button>
-      </li>
-      <li>
-        <button type="button" class="sky-opt" data-sky="blackhole">
-          <span class="sky-opt-glyph"><svg class="sky-glyph" viewBox="0 0 16 16"><circle class="is-solid" cx="8" cy="8" r="2.7"></circle><circle cx="8" cy="8" r="4.5"></circle><ellipse class="is-faint" cx="8" cy="8" rx="7.2" ry="1.8" transform="rotate(-8 8 8)"></ellipse></svg></span>
-          <span class="sky-opt-name">黑洞</span>
-          <span class="sky-opt-desc">事件视界，光亦折返</span>
-          <span class="sky-opt-en">BLACK HOLE</span>
-        </button>
-      </li>
-      <li>
-        <button type="button" class="sky-opt" data-sky="betelgeuse">
-          <span class="sky-opt-glyph"><svg class="sky-glyph" viewBox="0 0 16 16"><circle class="is-solid" cx="8" cy="8" r="3.2"></circle><circle class="is-faint" cx="8" cy="8" r="6.2"></circle></svg></span>
-          <span class="sky-opt-name">参宿四</span>
-          <span class="sky-opt-desc">红超巨星，余烬长明</span>
-          <span class="sky-opt-en">BETELGEUSE</span>
-        </button>
-      </li>
-    </ul>
+    <div class="snav-actions">
+      <div class="ws-net-all" role="group" aria-label="全局切换公网或局域网">
+        <button type="button" class="net-all-btn is-on" data-net-all="pub">公网</button>
+        <button type="button" class="net-all-btn" data-net-all="lan">局域网</button>
+      </div>
+      <button type="button" class="snav-link" id="snav-search-btn">搜索<kbd>⌘K</kbd></button>
+      <a class="snav-link snav-hide-sm" href="/workspace/write/">写作</a>
+      <a class="snav-link snav-hide-sm" href="https://stillfloating.top/?sf_blog=1">博客</a>
+      <a class="snav-link snav-hide-sm" href="/">入口</a>
+      <a class="snav-link" href="/workspace/?out=1">锁上</a>
+    </div>
   </div>
 </header>
 
 <main class="ws-main">
-  <section class="horbit" id="horbit" aria-label="X230 星轨总览">
-    <canvas id="pt-canvas" aria-hidden="true"></canvas>
-    <nav class="horbit-labels" aria-label="星轨航点">
-      <?= $orbitLabels ?>
-      <?= $orbitTags ?>
-    </nav>
-    <ol class="horbit-index" aria-label="工作舱索引">
-      <?= $orbitIndex ?>
-    </ol>
-  </section>
-
-  <div class="ws-container">
-    <section class="ws-mast">
-      <h1 class="ws-mast-title">工作区<span>WORKSPACE BAY</span></h1>
-      <div class="ws-mast-meta">
-        <span>MISSION ELAPSED TIME · X230</span>
-        <span class="ws-met" id="ws-met">-- 天 --:--:--</span>
-        <b>●</b> <?= $totalGroups ?> 舱 · <?= $totalItems ?> 个入口
-      </div>
-    </section>
-
-    <section class="ws-quota" id="ws-quota" aria-label="订阅与 API 额度">
-      <div class="ws-quota-bar">
-        <button type="button" class="ws-quota-toggle" id="ws-quota-toggle" aria-expanded="false" aria-controls="ws-quota-drawer">
-          <span class="ws-qtitle">QUOTA</span>
-          <span class="ws-qchips" id="ws-qchips">额度读取中…</span>
-        </button>
-        <div class="ws-qacts">
-          <span id="ws-qtime">--:--</span>
-          <button type="button" class="ws-qbtn" id="ws-qbtn-detail">详情 <span class="ws-qchev">▾</span></button>
-          <button type="button" class="ws-qbtn" id="ws-qbtn-refresh" title="刷新额度"><span>↻</span></button>
-        </div>
-      </div>
-      <div class="ws-quota-drawer" id="ws-quota-drawer" aria-hidden="true">
-        <div class="ws-quota-inner">
-          <div class="ws-qgrid" id="ws-qgrid"></div>
-          <div class="ws-qusage" id="ws-qusage" hidden></div>
-        </div>
-      </div>
-    </section>
-
-    <section class="ws-vpn" id="ws-vpn" aria-label="VPN 用量与链路汇报">
-      <div class="ws-vpn-bar">
-        <div class="ws-vpn-head-left">
-          <span class="ws-qtitle">VPN</span>
-          <span class="ws-vpn-heading">流量与链路汇报</span>
-          <span class="ws-vpn-pill" id="ws-vpn-pill"><span class="ws-qdot"></span>链路读取中…</span>
-        </div>
-        <div class="ws-qacts">
-          <span id="ws-vpn-time">--:--</span>
-          <button type="button" class="ws-qbtn" id="ws-vpn-copy" title="复制规范汇报文本">复制汇报</button>
-          <button type="button" class="ws-qbtn" id="ws-vpn-toggle" aria-expanded="false" aria-controls="ws-vpn-drawer">汇报单 <span class="ws-qchev">▾</span></button>
-          <button type="button" class="ws-qbtn" id="ws-vpn-refresh" title="强制刷新 VPN 与额度"><span>↻</span></button>
-        </div>
-      </div>
-
-      <div class="ws-vpn-meter">
-        <div class="ws-vpn-meter-row">
-          <span class="ws-vpn-provider" id="ws-vpn-provider">订阅总池 · Clash</span>
-          <span class="ws-vpn-summary" id="ws-vpn-summary">同步中…</span>
-        </div>
-        <div class="ws-vpn-track" aria-hidden="true">
-          <i class="ws-vpn-up" id="ws-vpn-bar-up" style="width:0%"></i>
-          <i class="ws-vpn-down" id="ws-vpn-bar-down" style="width:0%"></i>
-        </div>
-      </div>
-
-      <div class="ws-vpn-grid" id="ws-vpn-grid">
-        <div class="ws-vpn-cell">
-          <div class="ws-vpn-k">订阅上行 / 下行</div>
-          <div class="ws-vpn-v" id="ws-vpn-io">-- / --</div>
-          <div class="ws-vpn-subv" id="ws-vpn-io-sub">--</div>
-        </div>
-        <div class="ws-vpn-cell">
-          <div class="ws-vpn-k">剩余可用 / 到期</div>
-          <div class="ws-vpn-v" id="ws-vpn-left">--</div>
-          <div class="ws-vpn-subv" id="ws-vpn-exp">--</div>
-        </div>
-        <div class="ws-vpn-cell">
-          <div class="ws-vpn-k">X230 出口节点</div>
-          <div class="ws-vpn-v" id="ws-vpn-node">--</div>
-          <div class="ws-vpn-subv" id="ws-vpn-node-sub">--</div>
-        </div>
-        <div class="ws-vpn-cell">
-          <div class="ws-vpn-k">实时隧道速率</div>
-          <div class="ws-vpn-v" id="ws-vpn-sess">-- / --</div>
-          <div class="ws-vpn-subv" id="ws-vpn-sess-sub">--</div>
-        </div>
-      </div>
-
-      <div class="ws-vpn-drawer" id="ws-vpn-drawer" aria-hidden="true">
-        <div class="ws-vpn-drawer-inner">
-          <div class="ws-vpn-report-wrap">
-            <div class="ws-vpn-days" id="ws-vpn-days"></div>
-            <div class="ws-vpn-report-box">
-              <div class="ws-vpn-report-cap">
-                <span>标准化汇报文本（可直接复制发送）</span>
-                <button type="button" class="ws-qbtn" id="ws-vpn-copy-2">一键复制</button>
-              </div>
-              <pre class="ws-vpn-report" id="ws-vpn-report">正在生成汇报…</pre>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="ws-cf" id="ws-cf" aria-label="Codeforces 状态">
-      <div class="ws-cf-bar">
-        <button type="button" class="ws-cf-toggle" id="ws-cf-toggle" aria-expanded="false" aria-controls="ws-cf-drawer">
-          <span class="ws-qtitle">CODEFORCES</span>
-          <span class="ws-cf-summary" id="ws-cf-summary">zhang_tian_si_or_a_li · 读取中…</span>
-        </button>
-        <div class="ws-qacts">
-          <a class="ws-qbtn" href="https://codeforces.com/profile/zhang_tian_si_or_a_li" target="_blank" rel="noopener">主页 ↗</a>
-          <button type="button" class="ws-qbtn" id="ws-cf-btn-detail">详情 <span class="ws-qchev">▾</span></button>
-          <button type="button" class="ws-qbtn" id="ws-cf-refresh" title="刷新 Codeforces 状态"><span>↻</span></button>
-        </div>
-      </div>
-      <div class="ws-cf-drawer" id="ws-cf-drawer" aria-hidden="true">
-        <div class="ws-cf-drawer-inner">
-          <div class="ws-cf-grid" id="ws-cf-grid"></div>
-        </div>
-      </div>
-    </section>
-
-    <div class="ws-hud">
-      <div class="ws-chips" role="tablist" aria-label="切换航点">
-        <?= $chips ?>
-      </div>
-      <div class="ws-legend">
-        <span class="leg-pub"><i></i>PUBLIC 直连</span>
-        <span class="leg-gate"><i></i>GATE 鉴权</span>
-        <span class="leg-lan"><i></i>LAN 局域网 / TAILSCALE</span>
+  <section class="ws-stage" id="horbit" aria-label="星轨航点">
+    <div class="galaxy-layer" aria-hidden="true">
+      <div class="galaxy-img-wrap" id="galaxy-wrap">
+        <picture>
+          <source srcset="/workspace/galaxy-plate.webp?v=1" type="image/webp">
+          <img class="galaxy-img" src="/workspace/galaxy-plate.jpg?v=1" alt="" decoding="async">
+        </picture>
       </div>
     </div>
+    <canvas id="pt-canvas" aria-hidden="true"></canvas>
+    <nav class="horbit-labels" id="horbit-waypoints" aria-label="星轨舱室切换">
+      <?= $orbitTags ?>
+    </nav>
+    <div class="stage-coord stage-tr" aria-hidden="true">34°47′N · 114°21′E</div>
+  </section>
+
+  <aside class="ws-rail" aria-label="工作台与状态">
+    <div class="ws-tel-strip" role="region" aria-label="状态概览">
+      <button type="button" class="tel-cell" id="ws-quota-toggle" aria-expanded="false" aria-controls="ws-quota-drawer">
+        <span class="tel-k"><span>额度</span><span class="tel-dot ok" id="ws-qdot"></span></span>
+        <span class="tel-v" id="ws-qchips">读取中…</span>
+      </button>
+      <button type="button" class="tel-cell" id="ws-subs-toggle" aria-expanded="false" aria-controls="ws-subs-drawer">
+        <span class="tel-k"><span>到期</span><span class="tel-dot warn" id="ws-sdot"></span></span>
+        <span class="tel-v" id="ws-subs-chips">读取中…</span>
+      </button>
+      <button type="button" class="tel-cell" id="ws-cf-toggle" aria-expanded="false" aria-controls="ws-cf-drawer">
+        <span class="tel-k"><span>刷题</span><span class="tel-dot info" id="ws-cdot"></span></span>
+        <span class="tel-v" id="ws-cf-summary">读取中…</span>
+      </button>
+    </div>
+
+    <div class="ws-drawers">
+      <section class="ws-quota" id="ws-quota" aria-label="订阅与 API 额度">
+        <div class="ws-quota-drawer" id="ws-quota-drawer" aria-hidden="true">
+          <div class="ws-quota-inner">
+            <div class="ws-drawer-bar">
+              <span id="ws-qtime">--:--</span>
+              <div class="ws-qacts">
+                <button type="button" class="ws-qbtn" id="ws-qbtn-ccy" title="切换美元 / 人民币主显示">USD $</button>
+                <button type="button" class="ws-qbtn" id="ws-qbtn-refresh" title="刷新额度"><span>↻</span></button>
+              </div>
+            </div>
+            <div class="ws-qgrid" id="ws-qgrid"></div>
+            <div class="ws-qusage" id="ws-qusage" hidden></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="ws-subs" id="ws-subs" aria-label="订阅与服务器到期提醒">
+        <div class="ws-subs-drawer" id="ws-subs-drawer" aria-hidden="true">
+          <div class="ws-subs-inner">
+            <div class="ws-drawer-bar">
+              <span id="ws-subs-meta">到期台账</span>
+            </div>
+            <div id="ws-subs-body"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="ws-cf" id="ws-cf" aria-label="Codeforces 与 AtCoder 状态">
+        <div class="ws-cf-drawer" id="ws-cf-drawer" aria-hidden="true">
+          <div class="ws-cf-drawer-inner">
+            <div class="ws-drawer-bar">
+              <span id="ws-cf-full">CF / AtCoder</span>
+              <div class="ws-qacts">
+                <a class="ws-qbtn" href="https://codeforces.com/profile/zhang_tian_si_or_a_li" target="_blank" rel="noopener">CF ↗</a>
+                <a class="ws-qbtn" href="https://atcoder.jp/users/cater111" target="_blank" rel="noopener">ABC ↗</a>
+                <button type="button" class="ws-qbtn" id="ws-cf-refresh" title="刷新 CF 与 AtCoder 状态"><span>↻</span></button>
+              </div>
+            </div>
+            <div class="ws-cf-grid" id="ws-cf-grid"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <nav class="ws-chips" role="tablist" aria-label="切换舱室">
+      <?= $chips ?>
+    </nav>
 
     <section class="ws-deck" id="ws-deck" data-mode="one">
       <div class="panel-stack">
@@ -464,28 +382,23 @@ $totalGroups = count($groups);
     </section>
 
     <footer class="ws-foot">
-      <nav class="foot-links">
-        <a href="/workspace/?out=1">LOCK<span>/ 锁上</span></a>
-        <a href="/">HOME<span>/ 回到入口</span></a>
-        <a href="https://stillfloating.top/?sf_blog=1">BLOG<span>/ 返回博客</span></a>
-      </nav>
-      <p class="foot-hint">悬停或点击星轨节点切换舱室 · ← → 换舱 · / 或 ⌘K 检索入口与天象 · Esc 看全部</p>
+      <span class="ws-foot-met">X230 <span id="ws-met">-- 天 --:--:--</span> · <?= $totalItems ?> 项</span>
+      <span class="ws-foot-keys">← → 切舱 · ⌘K 搜索</span>
     </footer>
-  </div>
+  </aside>
 </main>
 
 <div class="ws-pal" id="ws-pal" role="dialog" aria-modal="true" aria-label="快速检索工作区" aria-hidden="true">
   <div class="ws-pal-box">
     <div class="ws-pal-head">
-      <span class="ws-pal-prefix">SEARCH</span>
-      <input type="search" id="ws-pal-input" aria-label="搜索工作区入口或天象" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="ws-pal-list" placeholder="输入服务名、域名、标签（如 terminal、lan、public、sky）…" autocomplete="off">
+      <span class="ws-pal-prefix">搜索</span>
+      <input type="search" id="ws-pal-input" aria-label="搜索工作区入口" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="ws-pal-list" placeholder="输入服务名、端口、域名或标签…" autocomplete="off">
       <button type="button" class="ws-pal-esc" id="ws-pal-esc">ESC</button>
     </div>
     <ul class="ws-pal-list" id="ws-pal-list" role="listbox" aria-label="搜索结果"></ul>
   </div>
 </div>
 
-<script src="/workspace/ws.js?v=17"></script>
+<script src="/workspace/ws.js?v=58"></script>
 </body>
 </html>
-

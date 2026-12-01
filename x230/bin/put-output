@@ -2,7 +2,7 @@
 """产出归位 put-output — 放进 工作产出/<分类>/，同步到 Google Drive 的 工作产出/，并写 INDEX.md。
 
 默认「复制」（不动原件，历史会话里的旧路径不会失效）；加 --move 才是移动。
-默认同步云端（gdrive:工作产出）；--no-drive 只落本地。
+默认同步云端（gdrive-zts:工作产出）；--no-drive 只落本地。
 拿不准的扩展名进 06-临时中转/<日期>/，每周复盘再归类。
 
 用法:
@@ -20,9 +20,9 @@ import subprocess
 import sys
 from datetime import datetime
 
-ROOT = os.path.expanduser("~/agent-share/工作产出")
+ROOT = "/home/zts/agent-share/工作产出"
 INDEX = os.path.join(ROOT, "INDEX.md")
-DRIVE_REMOTE = "gdrive:工作产出"
+DRIVE_REMOTE = "gdrive-zts:工作产出"
 
 CATS = {
     "01-文档报告": {".md", ".pdf", ".docx", ".doc", ".txt", ".epub", ".rst"},
@@ -43,6 +43,9 @@ COURSES = {
     "近代史": "作业/02-中国近现代史纲要",
     "民族宗教": "作业/03-民族宗教答题",
     "入学登记表": "作业/04-入学登记表",
+    "高等数学": "作业/06-高等数学",
+    "高数": "作业/06-高等数学",
+    "职业生涯规划": "作业/职业生涯规划",
 }
 
 
@@ -56,8 +59,13 @@ def guess_category(path: str) -> str:
 
 
 def _rclone(args, timeout=180):
+    proxy = "http://127.0.0.1:7897"
+    env = dict(os.environ, HTTPS_PROXY=proxy, HTTP_PROXY=proxy,
+               https_proxy=proxy, http_proxy=proxy, NO_PROXY="", no_proxy="",
+               RCLONE_CONFIG="/home/zts/.config/rclone/rclone.conf")
     try:
-        return subprocess.run(["rclone", *args], capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(["rclone", *args], capture_output=True, text=True,
+                              timeout=timeout, env=env)
     except FileNotFoundError:
         print("   [Drive] 找不到 rclone，跳过云端同步")
         return None
@@ -75,7 +83,7 @@ def _looks_sensitive(name: str) -> bool:
 
 
 def drive_sync(rel: str) -> None:
-    """把刚归位的条目推到 gdrive:工作产出/<同样路径>（失败只提示，不影响本地）。"""
+    """把刚归位的条目推到 gdrive-zts:工作产出/<同样路径>（失败只提示，不影响本地）。"""
     src = os.path.join(ROOT, rel)
     dst = f"{DRIVE_REMOTE}/{rel.replace(os.sep, '/')}"
     if _looks_sensitive(os.path.basename(rel)):
@@ -87,7 +95,7 @@ def drive_sync(rel: str) -> None:
     # rclone 不允许 copyto + 过滤器（"can't limit to single files when using filters"），
     # 单文件的安全拦截已经由 _looks_sensitive() 前置完成；只有目录复制才带排除表。
     if verb == "copy":
-        args += ["--exclude-from", os.path.expanduser("~/.config/rclone/sensitive-exclude.txt")]
+        args += ["--exclude-from", "/home/zts/.config/rclone/sensitive-exclude.txt"]
     r = _rclone(args)
     if r is None:
         return
@@ -98,8 +106,11 @@ def drive_sync(rel: str) -> None:
         return
     print(f"   [Drive] 已同步 -> {dst}")
     ri = _rclone(["copyto", INDEX, f"{DRIVE_REMOTE}/INDEX.md"], timeout=60) if os.path.exists(INDEX) else None
-    if ri is not None and ri.returncode == 0:
-        print(f"   [Drive] INDEX.md 已更新")
+    if ri is not None:
+        if ri.returncode == 0:
+            print("   [Drive] INDEX.md 已更新")
+        else:
+            print("   [Drive] INDEX.md 同步失败，条目已同步")
 
 
 def main() -> int:

@@ -16,14 +16,18 @@ header('Content-Type: application/json; charset=utf-8');
 
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 
-$forceQuery = (isset($_GET['force']) && $_GET['force'] === '1') ? '?force=1' : '';
+$force = isset($_GET['force']) && $_GET['force'] === '1';
+$file = '/www/wwwroot/192.0.2.10/wp-content/sf-private/quota.json';
+
+// Always prefer live loopback daemon on X230 (18014 -> 3903); fall back to synced cache only if unreachable.
 if (function_exists('curl_init')) {
-    $ch = curl_init('http://127.0.0.1:18014/live' . $forceQuery);
+    $liveUrl = 'http://127.0.0.1:18014/live' . ($force ? '?force=1' : '');
+    $ch = curl_init($liveUrl);
     if ($ch !== false) {
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_CONNECTTIMEOUT_MS => 1500,
-            CURLOPT_TIMEOUT_MS => ($forceQuery !== '' ? 9000 : 6000),
+            CURLOPT_CONNECTTIMEOUT_MS => 1200,
+            CURLOPT_TIMEOUT_MS => $force ? 10500 : 3500,
             CURLOPT_HTTPHEADER => ['Accept: application/json'],
         ]);
         $liveBody = curl_exec($ch);
@@ -42,7 +46,6 @@ if (function_exists('curl_init')) {
 }
 
 header('X-Quota-Source: cache');
-$file = '/www/wwwroot/192.0.2.10/wp-content/sf-private/quota.json';
 if (!is_readable($file)) {
     http_response_code(503);
     echo json_encode(['error' => 'quota_unavailable'], JSON_UNESCAPED_UNICODE);

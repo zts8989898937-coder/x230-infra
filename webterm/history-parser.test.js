@@ -47,6 +47,12 @@ test('AGY exited slash commands and autocomplete ghosts do not create fake turns
   assert.equal(d.turns[0].reply, '真正的回答');
 });
 
+test('a lone slash prompt cannot briefly appear as the newest conversation', () => {
+  for (const [agent, prompt] of [['codex', '› /resume'], ['agy', '> /model']]) {
+    assert.equal(parse(prompt, agent).turns.length, 0);
+  }
+});
+
 test('Codex /diff pager, /theme, /config, /resume and /status output are recognized cleanly', () => {
   const diffPager = 'diff --git a/x b/x\n~\n──────────────────────── 100% ─\n ↑/↓ to scroll · pgup/pgdn to page\n q close';
   const dp = parse(diffPager, 'codex');
@@ -106,4 +112,48 @@ test('a single quota label in a normal answer is not command output', () => {
   const p = parse('› Explain the setting\n\nThis example uses:\nWeekly limit: other value', 'codex');
   assert.equal(p.slashOutput, '');
   assert.match(p.turns[0].reply, /Weekly limit: other value/);
+});
+
+const claudeFrame = [
+  '────────────────────', '❯\u00a0尚未发送', '   草稿第二行', '────────────────────',
+  '  Sonnet 5.5 | ctx 13% (127k/1.0M) | in 127k / out 194 | $20.988',
+  '  ⏵⏵ bypass permissions on · 1 monitor',
+].join('\n');
+
+test('Claude screen reports an active spinner and keeps the composer and status out of dialogue', () => {
+  const screen = [
+    '  \x1b[48;5;238m❯ 已发送的问题',
+    '   问题第二行\x1b[49m',
+    '',
+    '● 已收到的回复',
+    '',
+    '\x1b[31m* Gusting…\x1b[0m (1m 24s · ↓ 3.7k tokens · thought for 1s)',
+    '  ⎿  Tip: Use /btw to ask a quick side question without interrupting Claude\'s',
+    '     current work',
+    '',
+    claudeFrame,
+  ].join('\n');
+  const data = parse(screen, 'claude', { panePath: '/' });
+  assert.equal(data.taskState, 'running');
+  assert.equal(data.cwd, '/');
+  assert.equal(data.model, 'Sonnet 5.5');
+  assert.equal(data.turns.length, 1);
+  assert.equal(data.turns[0].prompt, '已发送的问题\n问题第二行');
+  assert.equal(data.turns[0].reply, '● 已收到的回复');
+});
+
+test('Claude empty NBSP composer is idle even with a completed background monitor', () => {
+  const data = parse('❯ 问题\n\n● 答复\n\n✻ Brewed for 4m 7s · 1 monitor still running\n\n' +
+    claudeFrame.replace('尚未发送\n   草稿第二行', ''), 'claude');
+  assert.equal(data.taskState, 'input');
+  assert.equal(data.turns.length, 1);
+  assert.equal(data.turns[0].reply, '● 答复\n\n✻ Brewed for 4m 7s · 1 monitor still running');
+});
+
+test('Claude spinner and prompt examples in a reply code fence are preserved', () => {
+  const reply = ['```text', '* Gusting…', '────────────────────', '❯ sample', '────────────────────', '```'].join('\n');
+  const data = parse('❯ question\n\n' + reply + '\n\n' + claudeFrame, 'claude');
+  assert.equal(data.taskState, 'input');
+  assert.equal(data.turns.length, 1);
+  assert.equal(data.turns[0].reply, reply);
 });

@@ -1,1 +1,2 @@
-/home/zts/.local/bin/hermes-acp
+#!/bin/sh
+exec /home/zts/.hermes/hermes-agent/.hermes/bin/hermes-acp "$@"

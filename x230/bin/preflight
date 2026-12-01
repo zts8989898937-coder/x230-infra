@@ -1,1 +1,110 @@
-/home/zts/agent-share/工作产出/04-代码脚本/preflight
+#!/usr/bin/env python3
+"""preflight — 交付前一条命令跑完四件事，红黄绿一目了然。
+
+    preflight                        # 只查静态项（tsc / 技能路由）
+    preflight --film out/x.mp4       # 加查成片流参数
+    preflight --ui                   # 加跑站点视觉回归（约 30s）
+    preflight --json
+
+退出码：0 全绿；1 有失败项；2 用法/环境错误。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+LAB = Path.home() / "agent-share" / "video-lab"
+OK, WARN, FAIL = "OK", "WARN", "FAIL"
+
+
+def run(cmd: list[str], cwd: Path | None = None, timeout: int = 300) -> tuple[int, str]:
+    try:
+        p = subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
+    except FileNotFoundError:
+        return 127, f"命令不存在: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, f"超时（{timeout}s）"
+
+
+def check_tsc() -> dict:
+    if not (LAB / "package.json").exists():
+        return {"name": "TypeScript", "status": WARN, "detail": "video-lab 不存在，跳过"}
+    rc, out = run(["npx", "tsc", "--noEmit"], cwd=LAB, timeout=300)
+    tail = "\n".join(l for l in out.splitlines() if not l.startswith("npm notice"))[-400:]
+    return {"name": "TypeScript", "status": OK if rc == 0 else FAIL, "detail": tail or "无错误"}
+
+
+def check_film(path: Path) -> dict:
+    if not path.exists():
+        return {"name": "成片", "status": FAIL, "detail": f"文件不存在: {path}"}
+    rc, out = run([
+        "ffprobe", "-v", "error", "-show_entries",
+        "format=duration,size:stream=codec_type,codec_name,width,height,nb_frames",
+        "-of", "json", str(path),
+    ], timeout=60)
+    if rc != 0:
+        return {"name": "成片", "status": FAIL, "detail": out[-300:]}
+    d = json.loads(out)
+    streams = d.get("streams", [])
+    v = next((s for s in streams if s.get("codec_type") == "video"), None)
+    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    if not v:
+        return {"name": "成片", "status": FAIL, "detail": "没有视频流"}
+    dur = float(d.get("format", {}).get("duration", 0))
+    size_mb = float(d.get("format", {}).get("size", 0)) / 1e6
+    detail = (f"{v.get('codec_name')} {v.get('width')}×{v.get('height')} · "
+              f"{v.get('nb_frames', '?')} 帧 · {dur:.2f}s · {size_mb:.1f}MB · "
+              f"音轨 {'有' if has_audio else '无'}")
+    bad = v.get("codec_name") != "h264" or not has_audio
+    return {"name": "成片", "status": WARN if bad else OK, "detail": detail}
+
+
+def check_skills() -> dict:
+    if not shutil.which("skills-route"):
+        return {"name": "技能路由", "status": WARN, "detail": "skills-route 未安装"}
+    rc, out = run(["skills-route", "--check"], timeout=120)
+    last = [l for l in out.splitlines() if "命中" in l]
+    return {"name": "技能路由", "status": OK if rc == 0 else FAIL,
+            "detail": last[-1] if last else out[-200:]}
+
+
+def check_ui(timeout: int = 240) -> dict:
+    if not shutil.which("ui-suite"):
+        return {"name": "站点回归", "status": WARN, "detail": "ui-suite 未安装"}
+    rc, out = run(["ui-suite"], timeout=timeout)
+    lines = [l for l in out.splitlines() if l and not l.startswith("—")]
+    status = OK if rc == 0 else (WARN if rc == 3 else FAIL)
+    return {"name": "站点回归", "status": status, "detail": " | ".join(lines[-4:])[:400]}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="preflight", description="交付前自检")
+    ap.add_argument("--film", help="要检查的成片路径")
+    ap.add_argument("--ui", action="store_true", help="同时跑站点视觉回归")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    checks = [check_tsc(), check_skills()]
+    if a.film:
+        checks.append(check_film(Path(a.film).expanduser()))
+    if a.ui:
+        checks.append(check_ui())
+
+    bad = [c for c in checks if c["status"] == FAIL]
+    if a.json:
+        print(json.dumps({"checks": checks, "ok": not bad}, ensure_ascii=False, indent=2))
+    else:
+        width = max(len(c["name"]) for c in checks) + 2
+        for c in checks:
+            mark = {"OK": "✓", "WARN": "!", "FAIL": "✗"}[c["status"]]
+            print(f"{mark} {c['name']:<{width}}{c['status']:<6}{c['detail']}")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

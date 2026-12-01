@@ -33,7 +33,8 @@ test('webterm authentication, origin checks and file boundaries', { timeout: 200
   const upstreamRequests = [];
   const upstream = http.createServer((req, res) => {
     upstreamRequests.push(req.headers);
-    res.end('upstream');
+    if (req.url === '/tty/') res.setHeader('Content-Type', 'text/html');
+    res.end(req.url === '/tty/' ? '<html><head></head><body>upstream</body></html>' : 'upstream');
   });
   upstream.on('upgrade', (req, socket) => {
     upstreamRequests.push(req.headers);
@@ -94,6 +95,21 @@ test('webterm authentication, origin checks and file boundaries', { timeout: 200
     assert.equal((await exchange(port, '/tty/ws?arg=fixture', { upgrade: true, headers: { ...headers, Origin: origin } })).status, 101);
     assert.equal(upstreamRequests.at(-1).cookie, undefined);
     assert.equal(upstreamRequests.length, 2);
+  });
+
+  await t.test('ttyd advertises a same-origin WOFF2 asset behind authentication', async () => {
+    const tty = await exchange(port, '/tty/', { headers: cookie });
+    assert.equal(tty.status, 200);
+    assert.equal(tty.headers['cache-control'], 'no-store');
+    const [, fontPath] = tty.body.match(/href="(\/fonts\/[^"]+\.woff2)"[^>]*as="font"/) || [];
+    assert.ok(fontPath);
+    assert.equal((await exchange(port, fontPath)).status, 401);
+    const font = await exchange(port, fontPath, { headers: cookie });
+    assert.equal(font.status, 200);
+    assert.equal(font.headers['content-type'], 'font/woff2');
+    assert.match(font.headers['cache-control'], /^private,/);
+    assert.equal(font.body.slice(0, 4), 'wOF2');
+    assert.equal((await exchange(port, '/fonts/unknown.woff2', { headers: cookie })).status, 404);
   });
 
   await t.test('wallpapers and completion stay within their allowed directories', async () => {

@@ -2,17 +2,16 @@
 
 const http = require('http');
 const { requestTarget } = require('./request-policy');
-const { getLiveQuota, startTrafficStream } = require('./quota');
+const { getLiveQuota } = require('./quota');
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.QUOTA_LIVE_PORT || 3903);
 
-startTrafficStream();
 // Warm initial cache without blocking daemon startup, and keep quota fresh in background
 Promise.resolve(getLiveQuota({ force: false })).catch(() => {});
 setInterval(() => {
   Promise.resolve(getLiveQuota({ force: false })).catch(() => {});
-}, 60 * 1000);
+}, 30 * 1000);
 
 const server = http.createServer({ headersTimeout: 10000 }, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');

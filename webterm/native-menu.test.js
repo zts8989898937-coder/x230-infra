@@ -135,3 +135,60 @@ test('codex update prompt, skills and configuration menus parse as native menus'
   assert.equal(cfg.options.length, 2);
   assert.equal(cfg.selected, 0);
 });
+
+const conversationScreen = [
+  '  CLI    Other    (tab to cycle)', '', '  Conversations',
+  '  Type to search conversations...',
+  '  VPN Traffic Usage Troubleshooti…     75 steps',
+  '> Tab Closing Protection Mechanism      39 steps',
+  '  Cool and Practical Life Ideas          25 steps',
+].join('\n');
+
+test('agy Conversations accepts the screenshot layout without a footer and keeps offsets', () => {
+  const {parseTerminalHistory} = require('./history-parser');
+  const m = parse(conversationScreen, 'agy');
+  assert.equal(m?.kind, 'conversations');
+  assert.equal(m.selected, 1);
+  assert.deepEqual(m.options.map(o => o.label), [
+    'VPN Traffic Usage Troubleshooti…', 'Tab Closing Protection Mechanism', 'Cool and Practical Life Ideas'
+  ]);
+  assert.equal(parseTerminalHistory(conversationScreen, 'agy').menuActive, 'Conversations');
+});
+
+test('agy Conversations keeps the overlay during a filtered empty result', () => {
+  const screen = conversationScreen.split('\n').slice(0, 3).concat('  Search: missing', '  No conversations found').join('\n');
+  const m = parse(screen, 'agy');
+  assert.deepEqual(m?.options, []);
+  assert.equal(m.selected, -1);
+});
+
+test('agy Conversations rejects ambiguous rows, quoted fixtures and old prompts', () => {
+  assert.equal(parse(conversationScreen.replace('  Cool', '> Cool'), 'agy'), null);
+  assert.equal(parse(conversationScreen.replace('  Cool', '  wrapped line\n  Cool'), 'agy'), null);
+  assert.equal(parse('~~~\n' + conversationScreen + '\n~~~', 'agy'), null);
+  assert.equal(parse(conversationScreen + '\n─────\n> new prompt\n─────', 'agy'), null);
+  assert.equal(parse(conversationScreen, 'codex'), null);
+});
+
+test('agy Conversations keeps a preview for a frame missing the selection marker', () => {
+  const screen = conversationScreen.replace('> Tab', '  Tab');
+  assert.equal(parse(screen, 'agy'), null);
+  assert.equal(require('./history-parser').parseTerminalHistory(screen, 'agy').menuActive, 'Conversations');
+});
+
+test('a newer terminal menu takes precedence over old Conversations rows', () => {
+  const screen = conversationScreen + '\nSwitch Model\n> Gemini Argon\n  Gemini Hydrogen\nKeyboard: ↑/↓ Navigate enter Select esc Go Back';
+  assert.equal(parse(screen, 'agy')?.kind, 'model');
+  assert.equal(require('./history-parser').parseTerminalHistory(screen, 'agy').menuActive, 'Switch Model');
+});
+
+test('agy Conversations does not treat rows above later terminal output as the current picker', () => {
+  const screen = conversationScreen + '\n\nAgent exited\nzts@x230 ~ $';
+  assert.equal(parse(screen, 'agy'), null);
+  assert.equal(require('./history-parser').parseTerminalHistory(screen, 'agy').menuActive, '');
+});
+
+test('agy Conversations keeps its selected row when the key hints wrap', () => {
+  const screen = conversationScreen + '\nenter resume · esc exit\ntab Switch Tab';
+  assert.equal(parse(screen, 'agy')?.selected, 1);
+});

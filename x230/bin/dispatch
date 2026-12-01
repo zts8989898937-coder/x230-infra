@@ -1,1 +1,495 @@
-/home/zts/agent-share/工作产出/04-代码脚本/multi-ai-dispatch.py
+#!/usr/bin/env python3
+"""dispatch — 多 AI 统一分派入口（任务路由 + 并行扇出 + 台账）
+
+后端：
+  gpt                 OpenAI Codex CLI，**medium 推理档**（ChatGPT Plus，带 shell 工具；日常默认）
+  gpt-high            同上的 high 档 —— 只有硬骨头（架构评审、疑难 bug）才用
+  agy:<model>         Antigravity 桥（127.0.0.1:8899，纯文本，不转发 tool 步骤）
+  hydro / agycli:<m>  agy CLI 本体（**带文件/命令工具，能真干活**；默认 gemini-4-hydrogen-high，
+                      另有 -low/-high/-xhigh；cwd 继承调用处，DISPATCH_CWD 可覆盖）
+                      **自动走 agy-warmd 预热池**（省掉每轮 5s 鉴权/metadata；DISPATCH_AGY_WARM=0 可回退冷启动）
+  glm:<model>         智谱 GLM（open.bigmodel.cn，glm-5.3 / glm-5.3-flash）
+  deepseek:<model>    DeepSeek 官方 API（需 DEEPSEEK_API_KEY）
+
+例：
+  dispatch --to gpt --task "评审这个函数" --file a.py
+  dispatch --to agy:gemini-4-argon,glm:glm-5.3 --task "给三个标题" --json
+  dispatch --list
+
+台账：~/.local/state/multi-ai/ledger.jsonl（一行一任务，含耗时/字数/后端）
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+STATE = Path.home() / ".local" / "state" / "multi-ai"
+LEDGER = STATE / "ledger.jsonl"
+SECRETS = Path.home() / ".config" / "secrets"
+
+AGY_BASE = os.environ.get("AGY_BASE", "http://127.0.0.1:8899/v1")
+GLM_URL = "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"
+DEEPSEEK_URL = "https://api.deepseek.com/v1/chat/completions"
+
+_WARMD_RETRY = False
+
+AGY_MODELS = [
+    "claude-opus-5-5-high", "claude-sonnet-5-5-medium",
+    "gemini-4-argon-medium", "gemini-3.8-flash-medium", "gemini-3.5-flash-medium",
+    "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-xhigh",
+    "gpt-oss-120b-medium",
+]
+# 实测：gemini-4-argon-* 在 2026-11-09 15:00 无响应（疑似额度耗尽），路由默认避开
+GLM_MODELS = ["glm-5.3", "glm-5.3-flash"]
+
+
+def secret(name: str) -> str:
+    p = SECRETS / name
+    if p.exists():
+        return p.read_text().strip().splitlines()[0].strip()
+    return os.environ.get(name.upper().replace(".", "_").replace("-", "_"), "")
+
+
+def now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def log(entry: dict) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    with LEDGER.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def http_json(url: str, payload: dict, key: str, timeout: int) -> dict:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def call_gpt(prompt: str, profile: str, timeout: int, sandbox: str = "read-only") -> str:
+    cwd = os.environ.get("DISPATCH_CWD") or os.getcwd()
+    if cwd == "/":
+        cwd = str(Path.home())
+    cmd = ["codex", "-p", profile, "exec", "--skip-git-repo-check", "--sandbox", sandbox, "-C", cwd, prompt]
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    out = (p.stdout or "").strip()
+    if p.returncode != 0 and not out:
+        raise RuntimeError((p.stderr or "")[-800:])
+    return out[-20000:]
+
+
+def call_agy(prompt: str, model: str, timeout: int) -> str:
+    key = secret("agy-bridge.key") or "agy-local"
+    data = http_json(
+        f"{AGY_BASE}/chat/completions",
+        {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False},
+        key,
+        timeout,
+    )
+    return (data["choices"][0]["message"].get("content") or "").strip()
+
+
+def _agy_env() -> dict:
+    """agy 出网必须走 Clash 7897：本机 TUN 路由时有时无（2026-11-13 实测无路由，
+    直连被墙、agy models 超时）。已有代理变量则不覆盖；AGY_PROXY=off 关闭。"""
+    env = dict(os.environ)
+    if env.get("AGY_PROXY") == "off":
+        return env
+    proxy = env.get("AGY_PROXY") or "http://127.0.0.1:7897"
+    env.setdefault("HTTPS_PROXY", proxy)
+    env.setdefault("HTTP_PROXY", proxy)
+    env.setdefault("NO_PROXY", "127.0.0.1,localhost")
+    return env
+
+
+def call_agycli(prompt: str, model: str, timeout: int) -> str:
+    """走 agy CLI 本体（有文件/命令/子代理工具，能真的写文件、跑命令、出片）。
+
+    和 call_agy 的区别（2026-11-13 实测）：桥接 HTTP 只转发文本、丢掉 tool 步骤
+    （agy-bridge:19 原话「不适合当需要 tool-calling 的编码主模型」）；CLI 本体带
+    permissions.allow，headless 下能直接写文件（实测 19s 写出 hello.txt）。
+    cwd 继承调用处，可用 DISPATCH_CWD 覆盖；额外参数塞 DISPATCH_AGY_ARGS。
+    """
+    agy = os.path.expanduser(os.environ.get("AGY_BIN") or "~/.local/bin/agy")
+    cwd = os.environ.get("DISPATCH_CWD") or os.getcwd()
+    model = model or "gemini-4-hydrogen-high"
+    extra = [x for x in os.environ.get("DISPATCH_AGY_ARGS", "").split() if x]
+    # 先走预热池（agy-warmd）：冷启动那 5s 鉴权/metadata 已经在后台付掉了
+    if os.environ.get("DISPATCH_AGY_WARM", "1") not in ("0", "false", "no"):
+        global _WARMD_RETRY
+        r = _warmd({"op": "run", "model": model, "cwd": cwd, "prompt": prompt,
+                    "timeout": timeout, "args": extra}, timeout + 120)
+        if r is None and not _WARMD_RETRY:
+            _WARMD_RETRY = True
+            _warmd_start()
+            for _ in range(80):
+                if _warmd({"op": "status"}, 1.0) is not None:
+                    break
+                time.sleep(0.1)
+            r = _warmd({"op": "run", "model": model, "cwd": cwd, "prompt": prompt,
+                        "timeout": timeout, "args": extra}, timeout + 120)
+        if r is not None:
+            if r.get("ok") and (r.get("text") or "").strip():
+                return (r.get("text") or "")[-20000:]
+            if r.get("error") and "not found" not in str(r.get("error")):
+                pass  # 落回冷启动再试一次
+    cmd = [agy, "-p", prompt, "--model", model]
+    cmd += extra
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                       cwd=cwd, stdin=subprocess.DEVNULL, env=_agy_env())
+    out = (p.stdout or "").strip()
+    if p.returncode != 0 and not out:
+        raise RuntimeError((p.stderr or "")[-800:])
+    return out[-20000:]
+
+
+def _warmd_sock() -> str:
+    return os.environ.get("AGY_WARMD_SOCK") or os.path.join(
+        os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"agy-warmd-{os.getuid()}.sock")
+
+
+def _warmd(req: dict, timeout: float):
+    """给 agy-warmd 发一条请求（Unix socket，一行 JSON 往返）。"""
+    import socket as _socket
+    s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    s.settimeout(max(1.0, timeout))
+    try:
+        s.connect(_warmd_sock())
+        s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        return json.loads(buf.split(b"\n", 1)[0]) if buf else None
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        s.close()
+
+
+def _warmd_start() -> None:
+    """后台拉起 agy-warmd（不存在就静默失败，调用方回退冷启动）。"""
+    exe = shutil.which("agy-warmd") or os.path.expanduser(
+        "~/agent-share/工作产出/04-代码脚本/agy-warmd.py")
+    if not os.path.exists(exe):
+        return
+    try:
+        subprocess.Popen([sys.executable, exe], cwd=os.getcwd(), env=_agy_env(),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def call_glm(prompt: str, model: str, timeout: int) -> str:
+    key = secret("zai-coding-plan.key")
+    if not key:
+        raise RuntimeError("缺少 ~/.config/secrets/zai-coding-plan.key")
+    data = http_json(GLM_URL, {"model": model, "messages": [{"role": "user", "content": prompt}]}, key, timeout)
+    msg = data["choices"][0]["message"]
+    return (msg.get("content") or "").strip() or f"[reasoning] {msg.get('reasoning_content','')[:400]}"
+
+
+def call_deepseek(prompt: str, model: str, timeout: int) -> str:
+    key = os.environ.get("DEEPSEEK_API_KEY", "")
+    if not key:
+        raise RuntimeError("未设置 DEEPSEEK_API_KEY")
+    data = http_json(DEEPSEEK_URL, {"model": model, "messages": [{"role": "user", "content": prompt}]}, key, timeout)
+    return (data["choices"][0]["message"].get("content") or "").strip()
+
+
+def run_one(spec: str, prompt: str, timeout: int, *, sandbox: str = "read-only") -> dict:
+    cap = os.environ.get("DISPATCH_MAX_WAIT")
+    if cap:
+        timeout = min(timeout, int(cap))
+    t0 = time.time()
+    kind, _, model = spec.partition(":")
+    try:
+        if kind in ("gpt", "codex"):
+            text = call_gpt(prompt, model or "gpt", timeout, sandbox)
+        elif kind == "gpt-high":
+            text = call_gpt(prompt, "gpt-high", timeout, sandbox)
+        elif kind == "agy":
+            text = call_agy(prompt, model or "claude-sonnet-5-5-medium", timeout)
+        elif kind in ("agycli", "hydro"):
+            text = call_agycli(prompt, model or "gemini-4-hydrogen-high", timeout)
+        elif kind == "glm":
+            text = call_glm(prompt, model or "glm-5.3", timeout)
+        elif kind == "stub":
+            # 仅供 selftest 使用：stub:ok / stub:empty / stub:error
+            mode = model or "ok"
+            if mode == "empty":
+                text = ""
+            elif mode == "error":
+                raise RuntimeError("模拟后端报错")
+            elif mode == "slow":
+                time.sleep(min(3, timeout))
+                text = "late"
+            else:
+                text = "模拟回答：收到任务。"
+        elif kind == "deepseek":
+            text = call_deepseek(prompt, model or "deepseek-chat", timeout)
+        else:
+            raise RuntimeError(f"未知后端 {kind!r}")
+        # 空输出等同失败：agy 偶尔 ok 但正文为空，不能当成功结果参与互审
+        if not text or not text.strip():
+            raise RuntimeError("后端返回空内容")
+        ok, err = True, None
+    except subprocess.TimeoutExpired:
+        text, ok, err = "", False, f"后端超过 {timeout} 秒"
+    except Exception as e:  # noqa: BLE001
+        text, ok, err = "", False, str(e)[:800]
+    rec = {
+        "ts": now(),
+        "backend": spec,
+        "ok": ok,
+        "ms": int((time.time() - t0) * 1000),
+        "chars": len(text),
+        "prompt_sha": hashlib.sha256(prompt.encode()).hexdigest()[:12],
+        "error": err,
+        "output": text,
+    }
+    log({k: v for k, v in rec.items() if k != "output"})
+    return rec
+
+
+FALLBACK = {
+    "stub": ["stub:ok"],
+    "gpt": ["glm:glm-5.3"],
+    "gpt-high": ["gpt", "glm:glm-5.3"],
+    "agy": ["gpt"],
+    "agycli": ["gpt"],
+    "hydro": ["gpt"],
+    "glm": ["gpt"],
+    "deepseek": ["glm:glm-5.3"],
+}
+
+
+def run_with_fallback(spec: str, prompt: str, timeout: int, chain: bool = True, *, sandbox: str = "read-only") -> dict:
+    """失败时按 FALLBACK 链降一级重试，结果里标 fallback_from。"""
+    rec = run_one(spec, prompt, timeout, sandbox=sandbox)
+    if rec["ok"] or not chain:
+        return rec
+    kind = spec.split(":", 1)[0]
+    for alt in FALLBACK.get(kind, [])[:1]:
+        if alt == spec:
+            continue
+        rec2 = run_one(alt, prompt, timeout, sandbox=sandbox)
+        rec2["fallback_from"] = spec
+        rec2["error_first"] = rec["error"]
+        if rec2["ok"]:
+            return rec2
+    return rec
+
+
+def run_review(specs, prompt, judge, timeout, *, sandbox="read-only"):
+    """多路并行作答，再由 judge 合成；保留分歧。"""
+    run_dir = STATE / "runs" / (time.strftime("%Y%m%d-%H%M%S") + "-review")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    recs = {}
+    with cf.ThreadPoolExecutor(max_workers=max(1, len(specs))) as ex:
+        futs = {ex.submit(run_with_fallback, s, prompt, timeout, sandbox=sandbox): s for s in specs}
+        for fut in cf.as_completed(futs):
+            recs[futs[fut]] = fut.result()
+    parts = []
+    for spec in specs:
+        r = recs[spec]
+        body = r["output"] if r["ok"] else "[FAILED] " + str(r["error"])
+        (run_dir / (spec.replace(":", "-") + ".md")).write_text(
+            "# " + spec + chr(10) * 2 + str(r["ms"]) + "ms" + chr(10) * 2 + body, encoding="utf-8")
+        parts.append("### 回答者 " + spec + "（" + str(r["ms"]) + "ms）" + chr(10) + body[:6000])
+    judge_prompt = (
+        "下面是多个模型对同一任务的答案。请：1) 指出实质分歧；2) 判断哪个更可靠并说明依据；"
+        "3) 给出一份合并后的最终答案（保留各自成立的部分，删掉重复）。用中文，结构清晰，不要复述原答案。"
+        + chr(10) * 2 + "## 任务" + chr(10) + prompt[:4000] + chr(10) * 2 + (chr(10) * 2).join(parts)
+    )
+    j = run_with_fallback(judge, judge_prompt, timeout, sandbox=sandbox)
+    merged = j["output"] if j["ok"] else "[FAILED] " + str(j["error"])
+    (run_dir / "SUMMARY.md").write_text(
+        "# 互审结果" + chr(10) * 2
+        + "- 任务: " + prompt[:300] + chr(10)
+        + "- 参与: " + ", ".join(specs) + chr(10)
+        + "- 判官: " + judge + " (" + str(j["ms"]) + "ms)" + chr(10) * 2
+        + "## 合成" + chr(10) * 2 + merged + chr(10) * 2
+        + "## 原始回答" + chr(10) * 2 + (chr(10) * 2).join(parts),
+        encoding="utf-8")
+    print(json.dumps({
+        "run": str(run_dir),
+        "answers": {s: {"ok": recs[s]["ok"], "ms": recs[s]["ms"],
+                        "chars": len(recs[s]["output"]),
+                        "fallback_from": recs[s].get("fallback_from")} for s in specs},
+        "judge": {"ok": j["ok"], "ms": j["ms"], "fallback_from": j.get("fallback_from")},
+        "merged": merged,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def run_plan(path: Path, timeout: int, *, sandbox: str = "read-only") -> int:
+    """按 depends_on 拓扑执行；每个节点的输出写进 <state>/runs/<run>/<id>.md，最后汇总。"""
+    tasks = json.loads(path.read_text())
+    if not tasks:
+        print(json.dumps({"plan": str(path), "nodes": [], "note": "空计划"}, ensure_ascii=False))
+        return 0
+    run_dir = STATE / "runs" / time.strftime("%Y%m%d-%H%M%S")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    done: dict[str, str] = {}
+    pending = list(tasks)
+    order: list[str] = []
+    while pending:
+        progressed = False
+        for t in list(pending):
+            deps = t.get("depends_on", [])
+            if all(d in done for d in deps):
+                ctx = "\n\n".join(f"## 上游 {d}\n{done[d][:4000]}" for d in deps)
+                prompt = (t["task"] + ("\n\n" + ctx if ctx else "")).strip()
+                for f in t.get("file", []) or []:
+                    fp = Path(f).expanduser()
+                    if fp.exists():
+                        prompt += f"\n\n# 文件 {fp.name}\n```\n{fp.read_text()[:60000]}\n```"
+                r = run_one(t["to"], prompt, timeout, sandbox=sandbox)
+                out = r["output"] if r["ok"] else f"[FAILED] {r['error']}"
+                done[t["id"]] = out
+                (run_dir / f"{t['id']}.md").write_text(f"# {t['id']} · {t['to']}\n\n{r['ms']}ms\n\n{out}", encoding="utf-8")
+                log({"plan": str(path), "run": str(run_dir), "id": t["id"], "backend": t["to"], "ok": r["ok"], "ms": r["ms"]})
+                order.append(f"{t['id']} ({t['to']}) {'ok' if r['ok'] else 'FAIL'}")
+                pending.remove(t)
+                progressed = True
+        if not progressed:
+            raise SystemExit(f"计划有环或依赖缺失：{[t['id'] for t in pending]}")
+    summary = ["# 分派计划执行结果", "", f"- run: `{run_dir}`", f"- 节点: {len(order)}", ""]
+    summary += [f"{i+1}. {o}" for i, o in enumerate(order)]
+    summary += ["", "## 末节点输出", ""]
+    last = done[[t["id"] for t in tasks][-1]]
+    summary += [last[:8000]]
+    (run_dir / "SUMMARY.md").write_text("\n".join(summary), encoding="utf-8")
+    print(json.dumps({"run": str(run_dir), "nodes": order, "summary": str(run_dir / "SUMMARY.md")}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def selftest() -> int:
+    """故障注入自检：不联网，验证成功/空正文/报错/降级四条路径。"""
+    cases = []
+
+    r = run_one("stub:ok", "说点什么", 10)
+    cases.append(("成功路径", r["ok"] and r["chars"] > 0, f"ok={r['ok']} chars={r['chars']}"))
+
+    r = run_one("stub:empty", "说点什么", 10)
+    cases.append(("空正文判失败", (not r["ok"]) and "空内容" in (r["error"] or ""), f"err={r['error']}"))
+
+    r = run_one("stub:error", "说点什么", 10)
+    cases.append(("报错透传", (not r["ok"]) and "模拟后端报错" in (r["error"] or ""), f"err={r['error']}"))
+
+    r = run_with_fallback("stub:error", "说点什么", 10)
+    cases.append(("失败自动降级", r["ok"] and r.get("fallback_from") == "stub:error",
+                  f"ok={r['ok']} from={r.get('fallback_from')}"))
+
+    r = run_with_fallback("stub:error", "说点什么", 10, chain=False)
+    cases.append(("关链不降级", not r["ok"], f"ok={r['ok']}"))
+
+    bad = 0
+    for name, good, detail in cases:
+        print(("✓ " if good else "✗ ") + name + "  " + detail)
+        bad += 0 if good else 1
+    print("-" * 40)
+    print(("全部通过 " if bad == 0 else f"{bad} 项失败 ") + f"({len(cases)} 项)")
+    return 0 if bad == 0 else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="dispatch", description="多 AI 统一分派")
+    ap.add_argument("--to", help="后端，逗号分隔，如 gpt,agy:gemini-4-argon,glm:glm-5.3；缺省 hydro")
+    ap.add_argument("--task", help="任务文本")
+    ap.add_argument("--file", action="append", default=[], help="附加上下文文件（可多次）")
+    ap.add_argument("--timeout", type=int, default=600,
+                    help="单次后端调用超时（秒）；可由 DISPATCH_MAX_WAIT 设上限")
+    ap.add_argument("--sandbox", choices=("read-only", "workspace-write"), default="read-only",
+                    help="Codex 沙箱模式（默认只读）")
+    ap.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    ap.add_argument("--list", action="store_true", help="列出后端与模型")
+    ap.add_argument("--selftest", action="store_true", help="跑故障注入自检（不联网）")
+    ap.add_argument("--budget", action="store_true", help="看所有模型池子的剩余额度（调 model-budget）")
+    ap.add_argument("--plan", help="JSON 计划文件：[{id,to,task,depends_on,file}]，按依赖拓扑执行")
+    ap.add_argument("--review", action="store_true", help="互审模式：--to 列多个回答者，--judge 指定合成者")
+    ap.add_argument("--judge", default="gpt", help="互审判官后端（默认 gpt）")
+    a = ap.parse_args()
+    if a.timeout <= 0:
+        ap.error("--timeout 必须为正整数")
+    cap = os.environ.get("DISPATCH_MAX_WAIT")
+    if cap and (not cap.isdecimal() or int(cap) <= 0):
+        ap.error("DISPATCH_MAX_WAIT 必须为正整数")
+    if a.selftest:
+        return selftest()
+
+    if a.budget:
+        return subprocess.run(["model-budget"]).returncode
+
+    if a.list:
+        print("gpt                   Codex CLI (ChatGPT Plus, medium 档，默认)")
+        print("gpt-high              Codex CLI high 档（贵，只在硬任务用）")
+        print("agy:<model>           " + " ".join(AGY_MODELS))
+        print("hydro / agycli:<m>    agy CLI 本体（带工具）：gemini-4-hydrogen-high 默认，low/high/xhigh 可选")
+        print("glm:<model>           " + " ".join(GLM_MODELS))
+        print("deepseek:<model>      deepseek-chat / deepseek-reasoner（需 DEEPSEEK_API_KEY）")
+        return 0
+
+    if a.review:
+        if not a.to or not a.task:
+            ap.error("--review 需要 --to 与 --task")
+        return run_review([x.strip() for x in a.to.split(",") if x.strip()], a.task, a.judge, a.timeout, sandbox=a.sandbox)
+
+    if a.plan:
+        return run_plan(Path(a.plan), a.timeout, sandbox=a.sandbox)
+
+    if not a.task:
+        ap.error("需要 --task")
+    if not a.to:
+        a.to = os.environ.get("DISPATCH_DEFAULT", "hydro")  # 缺省交给 hydrogen 工兵
+
+    prompt = a.task
+    for f in a.file:
+        p = Path(f).expanduser()
+        try:
+            prompt += f"\n\n# 文件 {p.name}\n```\n{p.read_text()[:60000]}\n```"
+        except Exception as e:  # noqa: BLE001
+            prompt += f"\n\n# 文件 {p} 读取失败: {e}"
+
+    specs = [s.strip() for s in a.to.split(",") if s.strip()]
+    t0 = time.time()
+    if len(specs) == 1:
+        results = [run_one(specs[0], prompt, a.timeout, sandbox=a.sandbox)]
+    else:
+        with cf.ThreadPoolExecutor(max_workers=min(4, len(specs))) as ex:
+            results = list(ex.map(lambda s: run_one(s, prompt, a.timeout, sandbox=a.sandbox), specs))
+    total = int((time.time() - t0) * 1000)
+
+    if a.json:
+        print(json.dumps({"results": results, "total_ms": total}, ensure_ascii=False, indent=2))
+    else:
+        for r in results:
+            head = f"===== {r['backend']} · {'ok' if r['ok'] else 'FAIL'} · {r['ms']}ms · {r['chars']}字 ====="
+            print(head)
+            print(r["output"] if r["ok"] else f"[错误] {r['error']}")
+        if len(results) > 1:
+            print(f"===== 共 {len(results)} 路 · {total}ms =====")
+    return 0 if all(r["ok"] for r in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

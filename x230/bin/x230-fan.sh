@@ -1,27 +1,74 @@
 #!/bin/bash
-# X230 fan curve: quiet when cool, aggressive above 72C. Failsafe -> level 4.
+# X230 fan curve: zero-fork sysfs read, real 4C hysteresis, prevents 88C Turbo spikes.
 FAN=/proc/acpi/ibm/fan
+TEMP_FILE=""
+for tz in /sys/class/thermal/thermal_zone*; do
+  if [ -r "$tz/type" ] && [ "$(cat "$tz/type" 2>/dev/null)" = "x86_pkg_temp" ]; then
+    TEMP_FILE="$tz/temp"
+    break
+  fi
+done
+
 last=0
 set_level() {
   echo "level $1" > "$FAN" 2>/dev/null
 }
-while true; do
+
+read_temp() {
+  local raw=""
+  if [ -n "$TEMP_FILE" ] && [ -r "$TEMP_FILE" ]; then
+    read -r raw < "$TEMP_FILE" 2>/dev/null || raw=""
+    if [ -n "$raw" ] && [ "$raw" -gt 1000 ] 2>/dev/null; then
+      echo $(( raw / 1000 ))
+      return
+    fi
+  fi
+  local t
   t=$(sensors -u coretemp-isa-0000 2>/dev/null | awk '/temp1_input/{printf "%d", $2; exit}')
-  [ -z "$t" ] && t=70
-  # hysteresis: 4C between up/down thresholds
-  case "$last" in
-    [1-7]) up=$(( last == 1 ? 54 : last == 2 ? 62 : last == 3 ? 68 : last == 4 ? 74 : last == 5 ? 78 : 80 )) ;;
-    *) up=54 ;;
+  echo "${t:-72}"
+}
+
+target_up() {
+  local t=$1
+  if   [ "$t" -ge 76 ]; then echo 7
+  elif [ "$t" -ge 71 ]; then echo 6
+  elif [ "$t" -ge 65 ]; then echo 5
+  elif [ "$t" -ge 59 ]; then echo 4
+  elif [ "$t" -ge 52 ]; then echo 2
+  else echo 1
+  fi
+}
+
+down_thresh() {
+  case "$1" in
+    7) echo 72 ;;
+    6) echo 67 ;;
+    5) echo 61 ;;
+    4) echo 55 ;;
+    2) echo 48 ;;
+    *) echo 0 ;;
   esac
-  if   [ "$t" -ge 80 ]; then lvl=7
-  elif [ "$t" -ge 74 ]; then lvl=6
-  elif [ "$t" -ge 68 ]; then lvl=5
-  elif [ "$t" -ge 62 ]; then lvl=4
-  elif [ "$t" -ge 54 ]; then lvl=2
-  else lvl=1
+}
+
+while true; do
+  t=$(read_temp)
+  want=$(target_up "$t")
+  if [ "$last" -eq 0 ] || [ "$want" -gt "$last" ]; then
+    lvl=$want
+  elif [ "$want" -lt "$last" ]; then
+    dt=$(down_thresh "$last")
+    if [ "$t" -lt "$dt" ]; then
+      lvl=$want
+    else
+      lvl=$last
+    fi
+  else
+    lvl=$last
   fi
+
   if [ "$lvl" != "$last" ]; then
-    set_level "$lvl"; last=$lvl
+    set_level "$lvl"
+    last=$lvl
   fi
-  sleep 5
+  sleep 4
 done

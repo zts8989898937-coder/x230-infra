@@ -1,5 +1,5 @@
 const {chromium}=require('/usr/lib/node_modules/playwright');
-const fs=require('node:fs'),assert=require('node:assert/strict');
+const fs=require('node:fs'),assert=require('node:assert/strict'),path=require('node:path');
 (async()=>{const browser=await chromium.launch({headless:true});try{
  const context=await browser.newContext({viewport:{width:1440,height:900},hasTouch:true});
  await context.addInitScript(()=>{localStorage.setItem('wt_state_v1',JSON.stringify({version:2,seq:1,paneSeq:2,activeId:1,tabs:[{id:1,name:'滚动检查',activePaneId:'p1',root:{type:'split',dir:'h',ratio:.5,a:{type:'leaf',id:'p1',sess:'scroll-check'},b:{type:'leaf',id:'p2',sess:'unused'}}}]}));class ES{constructor(){this.readyState=1}addEventListener(){}close(){}}window.EventSource=ES;});
@@ -12,7 +12,8 @@ const fs=require('node:fs'),assert=require('node:assert/strict');
  for(const [width,height,dir,older,live] of [[1440,900,'h',false,false],[1440,900,'v',true,false],[390,844,'v',true,false],[1440,900,'v',true,true]]){
   await p.setViewportSize({width,height});await p.evaluate(({dir,older,live})=>{active.root.dir=dir;applyLayout();const s=paneHistState.get(getFocusedPaneEl());s.showOlder=older;renderHistList(getFocusedPaneEl());s.liveEl.open=live;s.listEl.scrollTop=s.listEl.scrollHeight;},{dir,older,live});await p.waitForTimeout(100);
   const opened=await metrics();assert.ok(opened.height>=100,'history drawer must not squeeze reply');await p.evaluate(()=>{const s=paneHistState.get(getFocusedPaneEl());s.showOlder=false;renderHistList(getFocusedPaneEl());});await p.waitForTimeout(80);const before=await metrics();await wheelUp();const after=await metrics();console.log(JSON.stringify({width,height,dir,older,live,before,after}));
-  await p.screenshot({path:'/home/zts/agent-share/工作产出/06-临时中转/2026-11-16/webterm-check/codex-scroll-'+width+'-'+dir+'-'+live+'.png'});assert.ok(before.height>=70,'reply scroll area must remain usable');assert.ok(after.top<before.top,'wheel must scroll reply upward');
+  if(process.env.WEBTERM_TEST_SHOTS) await p.screenshot({path:path.join(process.env.WEBTERM_TEST_SHOTS,'codex-scroll-'+width+'-'+dir+'-'+live+'.png')});
+  assert.ok(before.height>=70,'reply scroll area must remain usable');assert.ok(after.top<before.top,'wheel must scroll reply upward');
  }
 
  await p.setViewportSize({width:1440,height:900});await p.evaluate(()=>{active.root.dir='h';applyLayout();const s=paneHistState.get(getFocusedPaneEl());s.liveEl.open=false;s.showOlder=true;renderHistList(getFocusedPaneEl());});

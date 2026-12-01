@@ -1,1 +1,131 @@
-/home/zts/agent-share/工作产出/04-代码脚本/film
+#!/usr/bin/env bash
+# film — 把素材套上标题层，渲成成片（单镜头 / 多镜头）
+#
+#   film clip.mp4 --title "一行标题" --sub "副标题" --sec 6 --out out/x.mp4
+#   film still.jpg --image --title "静帧" --sec 4
+#   film --reel reel.json --out out/x.mp4 [--aspect 16:9|9:16|1:1]
+#
+# reel.json 结构：
+#   {"accent":"#e25822","audio":"campfire_audio.wav","footer":"张钿思 / 2026-11-09",
+#    "shots":[{"media":"orbit_gl.mp4","sec":3,"kicker":"01 / 3D","title":"…","sub":"…"},
+#             {"media":"camp.jpg","kind":"image","sec":2.5,"title":"静帧"}]}
+#
+# 素材会被复制进 video-lab/public/（Remotion 只能读 staticFile）。
+set -euo pipefail
+
+LAB="${FILM_LAB:-$HOME/agent-share/video-lab}"
+[ -d "$LAB" ] || { echo "找不到 video-lab: $LAB" >&2; exit 2; }
+
+media=""; reel=""; aspect="16:9"; title=""; sub=""; kicker=""; footer=""; title2=""; sub2=""
+audio=""; out=""; sec="6"; kind="video"; acc=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --reel) reel="$2"; shift 2 ;;
+    --aspect) aspect="$2"; shift 2 ;;
+    --title) title="$2"; shift 2 ;;
+    --sub) sub="$2"; shift 2 ;;
+    --kicker) kicker="$2"; shift 2 ;;
+    --footer) footer="$2"; shift 2 ;;
+    --title2) title2="$2"; shift 2 ;;
+    --sub2) sub2="$2"; shift 2 ;;
+    --audio) audio="$2"; shift 2 ;;
+    --accent) acc="$2"; shift 2 ;;
+    --sec) sec="$2"; shift 2 ;;
+    --out) out="$2"; shift 2 ;;
+    --image) kind="image"; shift ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    *) media="$1"; shift ;;
+  esac
+done
+
+mk_public() {  # 把文件放进 public/，同路径则跳过
+  local f="$1" base
+  base="$(basename "$f")"
+  [ -f "$f" ] || { echo "素材不存在: $f" >&2; return 1; }
+  mkdir -p "$LAB/public"
+  [ "$(realpath "$f")" = "$(realpath -m "$LAB/public/$base")" ] || cp -f "$f" "$LAB/public/$base"
+  printf '%s' "$base"
+}
+
+if [ -n "$reel" ]; then
+  [ -f "$reel" ] || { echo "reel 不存在: $reel" >&2; exit 2; }
+  props=$(python3 - "$reel" "$LAB" <<'PY'
+import json, os, shutil, sys
+reel_path, lab = sys.argv[1], sys.argv[2]
+data = json.load(open(reel_path, encoding='utf-8'))
+shots = data.get('shots') or []
+if not shots:
+    sys.exit('reel.json 里没有 shots')
+for s in shots:
+    src = s.get('media', '')
+    path = src if os.path.isabs(src) else os.path.join(os.path.dirname(os.path.abspath(reel_path)), src)
+    if not os.path.exists(path):
+        alt = os.path.join(lab, 'public', os.path.basename(src))
+        if not os.path.exists(alt):
+            sys.exit(f'找不到素材: {src}')
+        path = alt
+    base = os.path.basename(path)
+    dest = os.path.join(lab, 'public', base)
+    if os.path.realpath(path) != os.path.realpath(dest):
+        shutil.copy2(path, dest)
+    s['media'] = base
+audio = data.get('audio')
+if audio:
+    path = audio if os.path.isabs(audio) else os.path.join(os.path.dirname(os.path.abspath(reel_path)), audio)
+    if not os.path.exists(path):
+        path = os.path.join(lab, 'public', os.path.basename(audio))
+    if not os.path.exists(path):
+        sys.exit(f'找不到音频: {audio}')
+    dest = os.path.join(lab, 'public', os.path.basename(path))
+    if os.path.realpath(path) != os.path.realpath(dest):
+        shutil.copy2(path, dest)
+    data['audio'] = os.path.basename(path)
+print(json.dumps(data, ensure_ascii=False))
+PY
+) || exit 2
+  [ -n "$out" ] || out="$LAB/out/reel-$(date +%H%M%S).mp4"
+  case "$aspect" in
+    16:9) comp="Reel" ;;
+    9:16|vertical) comp="ReelVertical" ;;
+    1:1|square) comp="ReelSquare" ;;
+    *) echo "未知 --aspect: $aspect（16:9 / 9:16 / 1:1）" >&2; exit 2 ;;
+  esac
+  cd "$LAB"
+  log="$(mktemp)"
+  if npx remotion render src/index.ts "$comp" "$out" --props="$props" >"$log" 2>&1; then
+    tail -2 "$log"; echo "成片: $out"; rm -f "$log"; exit 0
+  else
+    echo "渲染失败，最后 30 行：" >&2; tail -30 "$log" >&2; rm -f "$log"; exit 1
+  fi
+fi
+
+[ -n "$media" ] || { echo "用法: film <媒体文件> --title … 或 film --reel reel.json" >&2; exit 2; }
+base=$(mk_public "$media") || exit 2
+
+if [ -n "$audio" ]; then
+  audio=$(mk_public "$audio") || exit 2
+fi
+
+[ -n "$out" ] || out="$LAB/out/film-$(date +%H%M%S).mp4"
+
+props=$(python3 - "$base" "$kind" "$sec" "$kicker" "$title" "$sub" "$footer" "$title2" "$sub2" "$audio" "$acc" <<'PY'
+import json, sys
+media, kind, sec, kicker, title, sub, footer, t2, s2, audio, acc = sys.argv[1:12]
+p = {"media": media, "kind": kind, "durationSec": float(sec),
+     "title": title or "TITLE", "subtitle": sub, "footer": footer,
+     "title2": t2, "subtitle2": s2}
+if kicker: p["kicker"] = kicker
+if acc: p["accent"] = acc
+if audio: p["audio"] = audio
+print(json.dumps(p, ensure_ascii=False))
+PY
+)
+
+cd "$LAB"
+log="$(mktemp)"
+if npx remotion render src/index.ts TitledFilm "$out" --props="$props" >"$log" 2>&1; then
+  tail -2 "$log"; echo "成片: $out"; rm -f "$log"
+else
+  echo "渲染失败，最后 30 行：" >&2; tail -30 "$log" >&2; rm -f "$log"; exit 1
+fi

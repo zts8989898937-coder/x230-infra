@@ -6,6 +6,8 @@ const path = require('path');
 const os = require('os');
 const { DatabaseSync } = require('node:sqlite');
 
+const dbFileCache = new Map();
+
 function decode(bytes) {
   const b = Buffer.from(bytes), fields = new Map();
   let at = 0;
@@ -56,8 +58,105 @@ function generation(data) {
   return { model, inputUncached, cacheRead, cacheWrite, output, responseId: text(first(u, 11)) };
 }
 
-function scanNativeUsage(roots = ['antigravity-cli', 'antigravity', 'antigravity-ide'].map(app => path.join(os.homedir(), '.gemini', app, 'conversations'))) {
+function defaultConversationRoots(homeDir = os.homedir()) {
+  const apps = ['antigravity-cli', 'antigravity', 'antigravity-ide'];
+  const roots = [];
+  const seenRoots = new Set();
+  const pushRoot = (dir) => {
+    const resolved = path.resolve(dir);
+    if (seenRoots.has(resolved)) return;
+    seenRoots.add(resolved);
+    roots.push(resolved);
+  };
+  for (const app of apps) {
+    pushRoot(path.join(homeDir, '.gemini', app, 'conversations'));
+  }
+  const accountsDir = path.join(homeDir, '.local/state/agy-accounts');
+  try {
+    for (const ent of fs.readdirSync(accountsDir, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      for (const app of apps) {
+        pushRoot(path.join(accountsDir, ent.name, '.gemini', app, 'conversations'));
+      }
+    }
+  } catch {}
+  return roots;
+}
+
+function statSignature(fullPath) {
+  let st;
+  try { st = fs.statSync(fullPath); } catch { return null; }
+  let walSig = '0:0';
+  try {
+    const wst = fs.statSync(fullPath + '-wal');
+    walSig = `${wst.size}:${wst.mtimeMs}`;
+  } catch {}
+  return `${st.size}:${st.mtimeMs}|${walSig}`;
+}
+
+function extractStepTimestamps(db) {
+  const byResponseId = new Map();
+  let maxTsMs = 0;
+  try {
+    for (const row of db.prepare('SELECT metadata FROM steps WHERE metadata IS NOT NULL').iterate()) {
+      try {
+        const f = decode(row.metadata);
+        const tBuf = first(f, 1);
+        if (!tBuf) continue;
+        const sec = first(decode(tBuf), 1);
+        if (!Number.isSafeInteger(sec) || sec < 1700000000 || sec > 2000000000) continue;
+        const tsMs = sec * 1000;
+        if (tsMs > maxTsMs) maxTsMs = tsMs;
+        const uBuf = first(f, 9);
+        if (!uBuf) continue;
+        const uf = decode(uBuf);
+        const rid = text(first(uf, 11)) || text(first(uf, 7));
+        if (rid && !byResponseId.has(rid)) byResponseId.set(rid, tsMs);
+      } catch {}
+    }
+  } catch {}
+  return { byResponseId, maxTsMs };
+}
+
+function readSingleDb(fullPath, sessionName) {
+  const sig = statSignature(fullPath);
+  if (!sig) return { failed: true, invalidRows: 0, records: [] };
+  const cached = dbFileCache.get(fullPath);
+  if (cached && cached.sig === sig) return cached.data;
+
+  const records = [];
+  let invalidRows = 0;
+  let failed = false;
+  let db;
+  try {
+    db = new DatabaseSync(fullPath, { readOnly: true });
+    if (db.prepare('PRAGMA user_version').get().user_version !== 1) throw Error('Unknown schema');
+    const { byResponseId, maxTsMs } = extractStepTimestamps(db);
+    for (const row of db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx').iterate()) {
+      try {
+        const r = generation(row.data);
+        if (!r) continue;
+        const tsMs = (r.responseId && byResponseId.get(r.responseId)) || maxTsMs || null;
+        records.push({ ...r, idx: row.idx, session: sessionName, tsMs });
+      } catch {
+        invalidRows++;
+      }
+    }
+  } catch {
+    failed = true;
+  } finally {
+    if (db) db.close();
+  }
+
+  const data = { failed, invalidRows, records };
+  // Never permanently cache transient lock failures
+  if (!failed) dbFileCache.set(fullPath, { sig, data });
+  return data;
+}
+
+function scanNativeUsage(roots = defaultConversationRoots()) {
   const records = [], seen = new Set();
+  const activePaths = new Set();
   let files = 0, failedFiles = 0, invalidRows = 0, legacyFiles = 0;
   for (const root of roots) {
     let names;
@@ -66,24 +165,27 @@ function scanNativeUsage(roots = ['antigravity-cli', 'antigravity', 'antigravity
       if (name.endsWith('.pb')) { legacyFiles++; continue; }
       if (!name.endsWith('.db')) continue;
       files++;
-      let db;
-      try {
-        db = new DatabaseSync(path.join(root, name), { readOnly: true });
-        if (db.prepare('PRAGMA user_version').get().user_version !== 1) throw Error('Unknown schema');
-        for (const row of db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx').iterate()) {
-          try {
-            const r = generation(row.data);
-            if (!r) continue;
-            const key = r.responseId ? 'response:' + r.responseId : name + ':' + row.idx;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            records.push({ ...r, session: name.slice(0, -3) });
-          } catch { invalidRows++; }
-        }
-      } catch { failedFiles++; }
-      finally { if (db) db.close(); }
+      const fullPath = path.join(root, name);
+      activePaths.add(fullPath);
+      const res = readSingleDb(fullPath, name.slice(0, -3));
+      if (res.failed) {
+        failedFiles++;
+        continue;
+      }
+      invalidRows += res.invalidRows;
+      for (const r of res.records) {
+        const key = r.responseId ? 'response:' + r.responseId : fullPath + ':' + r.idx;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        records.push(r);
+      }
+    }
+  }
+  if (roots.length > 0 && dbFileCache.size > activePaths.size + 64) {
+    for (const k of dbFileCache.keys()) {
+      if (!activePaths.has(k)) dbFileCache.delete(k);
     }
   }
   return { records, files, failedFiles, invalidRows, legacyFiles };
 }
-module.exports = { scanNativeUsage };
+module.exports = { scanNativeUsage, defaultConversationRoots };

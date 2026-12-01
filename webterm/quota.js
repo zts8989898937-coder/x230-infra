@@ -6,9 +6,11 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 
 const HOME = os.homedir();
-const CACHE_TTL_MS = 20 * 1000;
-const AGY_CLI_TTL_MS = 60 * 1000;
+const PRIMARY_AGY_HOME = path.join(HOME, '.local/state/agy-accounts/zts');
+const CACHE_TTL_MS = 10 * 1000;
+const AGY_CLI_TTL_MS = 45 * 1000;
 const AGY_CLI_CACHE = path.join(HOME, '.local/state/webterm/agy-cli-quota.json');
+const AGY_PRIMARY_CACHE = path.join(HOME, '.local/state/webterm/agy-primary-cli-quota.json');
 const MAX_QUOTA_RESPONSE = 2 * 1024 * 1024;
 const AGY_BIN = process.env.AGY_BIN || path.join(HOME, '.local/bin/agy');
 
@@ -17,6 +19,8 @@ let cachedAt = 0;
 let inflight = null;
 let agyCliRunning = false;
 let agyCliPromise = null;
+let agyPrimaryRunning = false;
+let agyPrimaryPromise = null;
 
 function normalizeResetTime(raw) {
   const s = String(raw || '').trim();
@@ -54,8 +58,8 @@ async function fetchJson(url, opts = {}, timeoutMs = 8000) {
   }
 }
 
-function writeAgyCliCache(payload) {
-  const dir = path.dirname(AGY_CLI_CACHE);
+function writeCacheFile(targetFile, payload) {
+  const dir = path.dirname(targetFile);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const temp = path.join(dir, '.quota-' + crypto.randomUUID());
   let created = false;
@@ -64,7 +68,7 @@ function writeAgyCliCache(payload) {
     fd = fs.openSync(temp, 'wx', 0o600);
     created = true;
     fs.writeFileSync(fd, JSON.stringify(payload));
-    fs.renameSync(temp, AGY_CLI_CACHE);
+    fs.renameSync(temp, targetFile);
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
     if (created) {
@@ -73,16 +77,25 @@ function writeAgyCliCache(payload) {
   }
 }
 
-function readAgyCliCache() {
-  const c = readJsonSafe(AGY_CLI_CACHE);
+function writeAgyCliCache(payload) {
+  writeCacheFile(AGY_CLI_CACHE, payload);
+}
+
+function readAgyCliCache(targetFile = AGY_CLI_CACHE) {
+  const c = readJsonSafe(targetFile);
   if (c && typeof c.ts === 'number' && (Array.isArray(c.entries) || c.pools)) return c;
   return null;
 }
 
+function readAgyModelFromFile(file) {
+  const s = readJsonSafe(file);
+  return s && typeof s.model === 'string' ? s.model.trim() : '';
+}
+
 function readAgySelectedModel() {
-  const s = readJsonSafe(path.join(HOME, '.gemini/antigravity-cli/settings.json'));
-  const raw = s && typeof s.model === 'string' ? s.model.trim() : '';
-  return raw ? raw.replace(/\s*\((?:Low|Medium|High)\)\s*$/i, '').trim() : '';
+  const raw = readAgyModelFromFile(path.join(HOME, '.local/state/agy-accounts/zts/.gemini/antigravity-cli/settings.json'))
+    || readAgyModelFromFile(path.join(HOME, '.gemini/antigravity-cli/settings.json'));
+  return raw ? raw.replace(/\s*\((?:Low|Medium|High|Xhigh)\)\s*$/i, '').trim() : '';
 }
 
 function readCodexCurrentModel() {
@@ -135,69 +148,92 @@ function inferPoolKey(pool, kind, fallbackIndex) {
   return (pool + '-' + kind).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || ('pool-' + fallbackIndex);
 }
 
-function triggerAgyCliRefresh(force = false) {
-  if (agyCliPromise) return agyCliPromise;
-  const c = readAgyCliCache();
+function parseAgyUsageText(text) {
+  const entries = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const parts = line.split('\t').map(s => s.trim());
+    if (parts.length < 3) continue;
+    const m = parts[2].match(/(\d+(?:\.\d+)?)\s*%/);
+    if (!m) continue;
+    const left = Number(m[1]);
+    const pool = parts[0];
+    const kind = parts[1];
+    const reset = sanitizeResetAt(normalizeResetTime(parts[3] || ''));
+    entries.push({
+      key: inferPoolKey(pool, kind, entries.length),
+      pool,
+      kind,
+      leftPct: left,
+      usedPct: Math.round((100 - left) * 10) / 10,
+      resetAt: reset
+    });
+  }
+  return entries;
+}
+
+function triggerPrimaryAgyRefresh(force = false) {
+  if (agyPrimaryPromise) return agyPrimaryPromise;
+  const c = readAgyCliCache(AGY_PRIMARY_CACHE);
   if (!force && c && (Date.now() - c.ts) < AGY_CLI_TTL_MS) return Promise.resolve(c);
-  agyCliRunning = true;
-  agyCliPromise = new Promise((resolve) => {
-    execFile(AGY_BIN, ['-p', '/usage'], { cwd: '/tmp', timeout: 60000, env: { ...process.env } }, (err, stdout, stderr) => {
+  if (!fs.existsSync(path.join(PRIMARY_AGY_HOME, '.gemini/antigravity-cli/antigravity-oauth-token'))) {
+    return Promise.resolve(c);
+  }
+  agyPrimaryRunning = true;
+  agyPrimaryPromise = new Promise((resolve) => {
+    const env = {
+      ...process.env,
+      HOME: PRIMARY_AGY_HOME,
+      HTTPS_PROXY: process.env.HTTPS_PROXY || 'http://127.0.0.1:7897',
+      HTTP_PROXY: process.env.HTTP_PROXY || 'http://127.0.0.1:7897'
+    };
+    execFile(AGY_BIN, ['-p', '/usage'], { cwd: '/tmp', timeout: 25000, env }, (err, stdout, stderr) => {
       try {
         if (err && !stdout) {
-          resolve(null);
+          resolve(c);
           return;
         }
-        const text = String(stdout || '') + '\n' + String(stderr || '');
-        const entries = [];
-        for (const line of text.split(/\r?\n/)) {
-          const parts = line.split('\t').map(s => s.trim());
-          if (parts.length < 3) continue;
-          const m = parts[2].match(/(\d+(?:\.\d+)?)\s*%/);
-          if (!m) continue;
-          const left = Number(m[1]);
-          const pool = parts[0];
-          const kind = parts[1];
-          const reset = normalizeResetTime(parts[3] || '');
-          entries.push({
-            key: inferPoolKey(pool, kind, entries.length),
-            pool,
-            kind,
-            leftPct: left,
-            usedPct: Math.round((100 - left) * 10) / 10,
-            resetAt: reset
-          });
-        }
+        const entries = parseAgyUsageText(String(stdout || '') + '\n' + String(stderr || ''));
         if (entries.length) {
           const payload = { ts: Date.now(), entries };
           try {
-            writeAgyCliCache(payload);
+            writeCacheFile(AGY_PRIMARY_CACHE, payload);
             cached = null;
             liveProvidersCache = null;
           } catch (e) {}
           resolve(payload);
           return;
         }
-        resolve(null);
+        resolve(c);
       } finally {
-        agyCliRunning = false;
-        agyCliPromise = null;
+        agyPrimaryRunning = false;
+        agyPrimaryPromise = null;
       }
     });
   });
-  return agyCliPromise;
+  return agyPrimaryPromise;
+}
+
+function triggerAgyCliRefresh(force = false) {
+  return triggerPrimaryAgyRefresh(force);
 }
 
 async function fetchAntigravity(opts = false) {
   const forceCli = typeof opts === 'object' ? !!opts.forceCli : !!opts;
   const waitCli = typeof opts === 'object' ? !!opts.waitCli : false;
-  const refreshPromise = triggerAgyCliRefresh(forceCli);
+  const waitTimeoutMs = typeof opts === 'object' && Number.isFinite(opts.waitTimeoutMs) ? opts.waitTimeoutMs : 7500;
+  const refreshPromise = triggerPrimaryAgyRefresh(forceCli);
   if (waitCli) {
-    await refreshPromise;
+    await Promise.race([
+      refreshPromise,
+      new Promise((resolve) => setTimeout(resolve, waitTimeoutMs))
+    ]);
   }
-  const cliCache = readAgyCliCache();
+  const cliCache = readAgyCliCache(AGY_PRIMARY_CACHE) || readAgyCliCache(AGY_CLI_CACHE);
   const cliEntries = Array.isArray(cliCache && cliCache.entries) ? cliCache.entries : [];
 
-  const tokFile = path.join(HOME, '.gemini/antigravity-cli/antigravity-oauth-token');
+  const primaryTokFile = path.join(PRIMARY_AGY_HOME, '.gemini/antigravity-cli/antigravity-oauth-token');
+  const backupTokFile = path.join(HOME, '.gemini/antigravity-cli/antigravity-oauth-token');
+  const tokFile = fs.existsSync(primaryTokFile) ? primaryTokFile : backupTokFile;
   const d = readJsonSafe(tokFile);
   const t = d && (d.token || d);
   const accessToken = t && t.access_token;
@@ -250,7 +286,7 @@ async function fetchAntigravity(opts = false) {
 
   const dynamicHints = { claudeVer: extractLatestClaudeVersion(liveModels) };
   const activeModel = readAgySelectedModel();
-  const plan = activeModel ? `Google AI Pro · ${activeModel}` : 'Google AI Pro';
+  const plan = activeModel ? `Google AI Ultra · ${activeModel}` : 'Google AI Ultra';
 
   const items = [];
   const seenKeys = new Set();
@@ -301,33 +337,87 @@ async function fetchAntigravity(opts = false) {
   return { id: 'agy', name: 'Antigravity', plan, status: 'ok', cliRefreshing: agyCliRunning, items };
 }
 
+function sanitizeResetAt(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.startsWith('1970-01-01')) return '';
+  return s;
+}
+
 function attachAgyAccounts(provider) {
   const state = readJsonSafe(path.join(HOME, '.local/state/agy-accounts/quota.json'));
-  const checkedAt = Number.isFinite(state?.checked) ? new Date(state.checked * 1000).toISOString() : null;
+  const stateCheckedMs = Number.isFinite(state?.checked) ? state.checked * 1000 : 0;
+  const primaryLive = readAgyCliCache(AGY_PRIMARY_CACHE);
+  const primaryLiveMs = primaryLive && Number.isFinite(primaryLive.ts) ? primaryLive.ts : 0;
+  const useLivePrimary = primaryLive && Array.isArray(primaryLive.entries) && primaryLive.entries.length > 0 && primaryLiveMs >= stateCheckedMs;
+
+  const checkedAt = Math.max(stateCheckedMs, primaryLiveMs) > 0
+    ? new Date(Math.max(stateCheckedMs, primaryLiveMs)).toISOString()
+    : null;
+  const accountSettings = {
+    primary: path.join(PRIMARY_AGY_HOME, '.gemini/antigravity-cli/settings.json'),
+    backup: path.join(HOME, '.gemini/antigravity-cli/settings.json')
+  };
   const windows = [
-    ['argon', 0, 'argon-w', 'Gemini 4 Argon · 周'],
-    ['gemini', 0, 'gem-w', 'Gemini · 周'],
-    ['gemini', 1, 'gem-5h', 'Gemini · 5 小时'],
-    ['third-party', 0, '3p-w', 'Claude + GPT · 周'],
-    ['third-party', 1, '3p-5h', 'Claude + GPT · 5 小时']
+    ['argon', 0, 'argon-w', 'Gemini 4 Argon · 周', true],
+    ['gemini', 1, 'gem-5h', 'Gemini · 5 小时', false],
+    ['gemini', 0, 'gem-w', 'Gemini · 周', false],
+    ['third-party', 1, '3p-5h', 'Claude + GPT · 5 小时', false],
+    ['third-party', 0, '3p-w', 'Claude + GPT · 周', false]
   ];
   const accounts = ['primary', 'backup'].map(role => {
+    const activeModel = readAgyModelFromFile(accountSettings[role]);
+    if (role === 'primary' && useLivePrimary) {
+      const byKey = new Map();
+      for (const e of primaryLive.entries) byKey.set(e.key, e);
+      const items = [];
+      const missingWindows = [];
+      for (const [, , key, label, optional] of windows) {
+        const hit = byKey.get(key);
+        if (!hit || !Number.isFinite(hit.leftPct)) {
+          if (!optional) missingWindows.push(label);
+          continue;
+        }
+        items.push({
+          key,
+          label,
+          leftPct: hit.leftPct,
+          resetAt: sanitizeResetAt(hit.resetAt)
+        });
+      }
+      return {
+        role,
+        email: state?.emails?.[role] || 'primary@example.com',
+        activeModel,
+        status: '已核验',
+        checkedAt: new Date(primaryLiveMs).toISOString(),
+        items,
+        missingWindows
+      };
+    }
+
     const status = state?.[role + '_status'] || '等待首次查询';
     const items = [];
     const missingWindows = [];
     if (status === '已核验' || status === '服务未返回额度') {
-      for (const [pool, index, key, label] of windows) {
+      for (const [pool, index, key, label, optional] of windows) {
         const leftPct = state[role]?.[pool]?.[index];
         if (!Number.isFinite(leftPct) || leftPct < 0 || leftPct > 100) {
-          missingWindows.push(label);
+          if (!optional) missingWindows.push(label);
           continue;
         }
-        const reportedReset = state.resets?.[role]?.[pool]?.[index];
-        const previous = role === 'primary' && provider.items?.find(item => item.key === key && item.leftPct === leftPct);
-        items.push({ key, label, leftPct, resetAt: reportedReset || previous?.resetAt || '' });
+        const resetAt = sanitizeResetAt(state.resets?.[role]?.[pool]?.[index]);
+        items.push({ key, label, leftPct, resetAt });
       }
     }
-    return { role, email: state?.emails?.[role] || '', status, items, missingWindows };
+    return {
+      role,
+      email: state?.emails?.[role] || '',
+      activeModel,
+      status,
+      checkedAt: stateCheckedMs ? new Date(stateCheckedMs).toISOString() : null,
+      items,
+      missingWindows
+    };
   });
   return { ...provider, accounts, accountsCheckedAt: checkedAt };
 }
@@ -405,7 +495,9 @@ async function fetchCodex() {
           });
         }
         const curModel = readCodexCurrentModel();
-        const planBase = 'ChatGPT ' + (r.json.plan_type || 'Plus');
+        const rawPlan = String(r.json.plan_type || 'Plus');
+        const capPlan = rawPlan.charAt(0).toUpperCase() + rawPlan.slice(1);
+        const planBase = 'ChatGPT ' + capPlan;
         return { id: 'codex', name: 'Codex', plan: curModel ? `${planBase} · ${curModel}` : planBase, status: 'ok', items };
       }
     } catch (e) {}
@@ -475,54 +567,98 @@ async function fetchDeepSeek() {
 }
 
 async function fetchXPeach() {
-  let key = '';
-  const st = readJsonSafe(path.join(HOME, '.claude-xpeach/settings.json'));
-  if (st && st.env) key = st.env.ANTHROPIC_AUTH_TOKEN || st.env.ANTHROPIC_API_KEY || '';
-  if (!key) {
+  const candidates = [];
+  const seenKeys = new Set();
+  const addCandidate = (label, key) => {
+    const k = String(key || '').trim();
+    if (!k || seenKeys.has(k)) return;
+    seenKeys.add(k);
+    candidates.push({ label, key: k });
+  };
+
+  for (const [label, rel] of [['主配置', '.claude/settings.json'], ['xpeach 配置', '.claude-xpeach/settings.json']]) {
+    const st = readJsonSafe(path.join(HOME, rel));
+    const env = st && st.env;
+    if (!env) continue;
+    const base = String(env.ANTHROPIC_BASE_URL || '');
+    if (base && !/xpeach\.codes/i.test(base)) continue;
+    addCandidate(label, env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || '');
+  }
+  if (!candidates.length) {
     try {
       const txt = fs.readFileSync(path.join(HOME, '.config/secrets/xpeach-codes.txt'), 'utf8');
       const m = txt.match(/sk-[A-Za-z0-9_-]+/);
-      if (m) key = m[0];
+      if (m) addCandidate('secrets', m[0]);
     } catch (e) {}
   }
-  if (!key) return { id: 'xpeach', name: 'XPeach', plan: 'Claude 0.5x', status: 'err', error: '未配置 Key' };
-
-  try {
-    const r = await fetchJson('https://xpeach.codes/api/usage/token/', {
-      headers: { 'Authorization': 'Bearer ' + key, 'User-Agent': 'webterm/1.0' }
-    });
-    const d = r.json && r.json.data;
-    if (r.ok && d) {
-      const usedUsd = (Number(d.total_used || 0) / 500000);
-      if (d.unlimited_quota) {
-        return {
-          id: 'xpeach',
-          name: 'XPeach',
-          plan: 'Claude 0.5x',
-          status: 'ok',
-          unlimited: true,
-          usedText: '$' + usedUsd.toFixed(2),
-          detail: '不限额 Key（站内总余额需网页查看）'
-        };
-      }
-      const total = Number(d.total_granted || 0) / 500000;
-      const avail = Number(d.total_available || 0) / 500000;
-      const leftPct = total > 0 ? Math.max(0, Math.min(100, Math.round(avail / total * 1000) / 10)) : 0;
-      return {
-        id: 'xpeach',
-        name: 'XPeach',
-        plan: 'Claude 0.5x',
-        status: 'ok',
-        unlimited: false,
-        usedText: '$' + usedUsd.toFixed(2),
-        leftText: '$' + avail.toFixed(2),
-        items: [{ label: 'Key 额度', leftPct, usedPct: Math.round((100 - leftPct) * 10) / 10 }]
-      };
-    }
-    return { id: 'xpeach', name: 'XPeach', plan: 'Claude 0.5x', status: 'err', error: 'HTTP ' + r.status };
-  } catch (e) {
-    return { id: 'xpeach', name: 'XPeach', plan: 'Claude 0.5x', status: 'err', error: '请求失败' };
+  if (!candidates.length) {
+    return { id: 'xpeach', name: 'XPeach', plan: 'Claude 中转', status: 'err', error: '未配置 Key' };
   }
+
+  const results = await Promise.all(candidates.map(async (c) => {
+    try {
+      const r = await fetchJson('https://xpeach.codes/api/usage/token/', {
+        headers: { 'Authorization': 'Bearer ' + c.key, 'User-Agent': 'webterm/1.0' }
+      });
+      const d = r.json && r.json.data;
+      if (!r.ok || !d) return { ok: false, status: r.status, label: c.label };
+      const usedUsd = Number(d.total_used || 0) / 500000;
+      const totalUsd = Number(d.total_granted || 0) / 500000;
+      const availUsd = Number(d.total_available || 0) / 500000;
+      return {
+        ok: true,
+        label: c.label,
+        name: String(d.name || c.label),
+        unlimited: !!d.unlimited_quota,
+        usedUsd: Number(usedUsd.toFixed(2)),
+        totalUsd: Number(totalUsd.toFixed(2)),
+        availUsd: Number(availUsd.toFixed(2))
+      };
+    } catch {
+      return { ok: false, status: 0, label: c.label };
+    }
+  }));
+
+  const okKeys = results.filter(r => r.ok);
+  if (!okKeys.length) {
+    const st = results[0] && results[0].status ? ('HTTP ' + results[0].status) : '请求失败';
+    return { id: 'xpeach', name: 'XPeach', plan: 'Claude 中转', status: 'err', error: st };
+  }
+
+  const totalUsedUsd = Number(okKeys.reduce((s, k) => s + k.usedUsd, 0).toFixed(2));
+  const allUnlimited = okKeys.every(k => k.unlimited);
+  const keySummary = okKeys.map(k => `${k.name}: $${k.usedUsd.toFixed(2)}`).join(' · ');
+
+  if (allUnlimited) {
+    return {
+      id: 'xpeach',
+      name: 'XPeach',
+      plan: 'Claude 按量中转',
+      status: 'ok',
+      unlimited: true,
+      usedUsd: totalUsedUsd,
+      usedText: '$' + totalUsedUsd.toFixed(2),
+      keys: okKeys.map(k => ({ name: k.name, label: k.label, usedUsd: k.usedUsd, unlimited: k.unlimited })),
+      detail: okKeys.length > 1 ? `已汇总 ${okKeys.length} 个 Key（${keySummary}）` : '不限额 Key（站内总余额需网页查看）'
+    };
+  }
+
+  const totalGranted = okKeys.reduce((s, k) => s + (k.unlimited ? 0 : k.totalUsd), 0);
+  const totalAvail = okKeys.reduce((s, k) => s + (k.unlimited ? 0 : Math.max(0, k.availUsd)), 0);
+  const leftPct = totalGranted > 0 ? Math.max(0, Math.min(100, Math.round(totalAvail / totalGranted * 1000) / 10)) : 0;
+  return {
+    id: 'xpeach',
+    name: 'XPeach',
+    plan: 'Claude 按量中转',
+    status: 'ok',
+    unlimited: false,
+    usedUsd: totalUsedUsd,
+    usedText: '$' + totalUsedUsd.toFixed(2),
+    leftText: '$' + totalAvail.toFixed(2),
+    keys: okKeys.map(k => ({ name: k.name, label: k.label, usedUsd: k.usedUsd, unlimited: k.unlimited, availUsd: k.availUsd })),
+    detail: okKeys.length > 1 ? keySummary : undefined,
+    items: [{ label: 'Key 额度', leftPct, usedPct: Math.round((100 - leftPct) * 10) / 10 }]
+  };
 }
 
 function clashUnixGet(sockPath, apiPath, timeoutMs = 2500) {
@@ -867,7 +1003,7 @@ async function fetchVpn(opts = {}) {
   return result;
 }
 
-const LIVE_PROVIDERS_TTL_MS = 20 * 1000;
+const LIVE_PROVIDERS_TTL_MS = 8 * 1000;
 let liveProvidersCache = null;
 let liveProvidersAt = 0;
 let liveProvidersInflight = null;
@@ -877,10 +1013,10 @@ async function getLiveProviders(force = false) {
   if (!force && liveProvidersCache && (now - liveProvidersAt) < LIVE_PROVIDERS_TTL_MS) {
     return liveProvidersCache;
   }
-  if (liveProvidersInflight) return liveProvidersInflight;
+  if (!force && liveProvidersInflight) return liveProvidersInflight;
   const work = (async () => {
     const [agy, codex, deepseek, xpeach] = await Promise.all([
-      fetchAntigravity({ forceCli: force, waitCli: force }),
+      fetchAntigravity({ forceCli: force, waitCli: force, waitTimeoutMs: 7500 }),
       fetchCodex(),
       fetchDeepSeek(),
       fetchXPeach()
@@ -897,20 +1033,21 @@ async function getLiveProviders(force = false) {
   }
 }
 
-const { getTokenUsage } = require('./token-usage');
+const { getTokenUsage, refreshFxRate } = require('./token-usage');
+const { getSubscriptions } = require('./subscriptions');
 
 async function getLiveQuota(opts = {}) {
   const force = !!opts.force;
-  const [providers, vpn] = await Promise.all([
-    getLiveProviders(force),
-    fetchVpn({ forceSub: force })
-  ]);
+  if (force) refreshFxRate(true).catch(() => {});
+  const providers = await getLiveProviders(force);
   const usage = getTokenUsage({ providers, force });
+  const subscriptions = getSubscriptions();
   return {
     updatedAt: new Date().toISOString(),
     providers,
-    vpn,
-    usage
+    vpn: null,
+    usage,
+    subscriptions
   };
 }
 
@@ -924,16 +1061,16 @@ async function getQuota(opts = false) {
   if (inflight) return inflight;
   inflight = (async () => {
     try {
-      const [agy, codex, deepseek, xpeach, vpn] = await Promise.all([
+      const [agy, codex, deepseek, xpeach] = await Promise.all([
         fetchAntigravity({ forceCli: force, waitCli }),
         fetchCodex(),
         fetchDeepSeek(),
-        fetchXPeach(),
-        fetchVpn()
+        fetchXPeach()
       ]);
       const providers = [attachAgyAccounts(agy), codex, deepseek, xpeach];
       const usage = getTokenUsage({ providers, force });
-      cached = { updatedAt: new Date().toISOString(), providers, vpn, usage };
+      const subscriptions = getSubscriptions();
+      cached = { updatedAt: new Date().toISOString(), providers, vpn: null, usage, subscriptions };
       cachedAt = Date.now();
       return cached;
     } finally {

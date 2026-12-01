@@ -265,5 +265,59 @@ test('folded conversation regressions on desktop LAN and mobile HTTPS', async t 
       if (st.pendingSendEl.hidden) throw Error('metadata dismissed pending message');
       st.pendingSendEl.hidden = true;
     });
+
+    await run('a newly arriving turn leaves the reader and the older drawer in place', async () => {
+      const reply = Array.from({length:100}, (_, i) => 'Answer line ' + i).join('\n');
+      const rounds = Array.from({length:16}, (_, i) => ({
+        ...turn(reply, 'round-' + i), index: i + 1, prompt:'Question ' + i, summary:'Question ' + i
+      }));
+      st.showOlder = true;
+      const current = {...snapshot('reading-1', reply), turns:rounds};
+      applyHistData(pane, current, true, false);
+      await frame();
+      const list = st.listEl;
+      const drawer = st.olderHostEl.querySelector('.hist-older-list');
+      const row = drawer.children[4];
+      row.focus({preventScroll:true});
+      drawer.scrollTop = 95;
+      const drawerTop = drawer.scrollTop;
+      list.scrollTop = 250;
+      await frame();
+      const content = st.dom.turnWrapEl;
+      const replyOffset = () => content.querySelector('.hist-reply').getBoundingClientRect().top - list.getBoundingClientRect().top;
+      const before = replyOffset();
+      if (st.stickToBottom || list.scrollTop < 100) throw Error('fixture did not pause above the tail');
+      const next = {...turn('next reply', 'next-round'), index:17, prompt:'A new question'};
+      applyHistData(pane, {...current, digest:'reading-2', turns:[...rounds, next]}, false, true);
+      await frame();
+      if (st.followLatest || st.dom.turnWrapEl !== content || Math.abs(replyOffset() - before) > 2) {
+        throw Error('new turn displaced the old answer');
+      }
+      if (drawer.children[4] !== row || document.activeElement !== row || drawer.scrollTop !== drawerTop) {
+        throw Error('drawer rebuilt or moved on refresh');
+      }
+      st.jumpEl.click();
+      if (st.selectedKey !== 'next-round' || !st.stickToBottom) throw Error('jump did not resume latest');
+    });
+
+    await run('a late HTTP response and a stale reconnect cannot overwrite the rendered revision', async () => {
+      const original = window.fetch;
+      let respond;
+      window.fetch = (url, options) => url.startsWith('/history?')
+        ? new Promise(resolve => { respond = resolve; })
+        : original(url, options);
+      try {
+        const pending = refreshHistPane(pane, false, true);
+        const es = st.es;
+        es.emit('hist', {...snapshot('ordered-new', 'current reply'), revision:20});
+        await frame();
+        respond(Response.json({...snapshot('ordered-http', 'outdated HTTP reply'), revision:19}));
+        await pending;
+        es.dispatchEvent(new Event('open'));
+        es.emit('hist', {...snapshot('ordered-old', 'outdated SSE reply'), revision:18});
+        await frame();
+        if (st.data.digest !== 'ordered-new' || st.es === es) throw Error('stale response was applied');
+      } finally { window.fetch = original; }
+    });
   });
 });

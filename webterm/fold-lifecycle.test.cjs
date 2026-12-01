@@ -27,8 +27,8 @@ for (const width of [1440, 390]) {
           }))
         }));
         window.EventSource = class { addEventListener() {} close() {} };
-        const interval = window.setInterval.bind(window);
-        window.setInterval = (fn, delay, ...args) => delay === 800 ? 0 : interval(fn, delay, ...args);
+        const timeout = window.setTimeout.bind(window);
+        window.setTimeout = (fn, delay, ...args) => delay === 800 ? 0 : timeout(fn, delay, ...args);
       });
       await page.route('**/*', route => {
         const url = new URL(route.request().url());
@@ -181,7 +181,7 @@ for (const width of [1440, 390]) {
         const payloads = await page.evaluate(async () => {
           const st = paneHistState.get(getFocusedPaneEl());
           st.data.menuActive = 'Select Model';
-          st.searchEl.focus();
+          st.inputEl.blur();
           const original = window.fetch;
           const sent = [];
           window.fetch = (url, init) => {
@@ -190,7 +190,7 @@ for (const width of [1440, 390]) {
             return Promise.resolve(Response.json({ok: true}));
           };
           try {
-            st.searchEl.dispatchEvent(new KeyboardEvent('keydown', {
+            st.listEl.dispatchEvent(new KeyboardEvent('keydown', {
               bubbles: true, cancelable: true, altKey: true, key: 'm', code: 'KeyM'
             }));
             await new Promise(resolve => setTimeout(resolve, 100));
@@ -206,7 +206,7 @@ for (const width of [1440, 390]) {
       await t.test('holding Alt+M sends one shortcut and keeps an unfocused draft', async () => {
         const result = await page.evaluate(async () => {
           const st = paneHistState.get(getFocusedPaneEl());
-          st.searchEl.focus();
+          st.inputEl.blur();
           st.inputEl.value = '保留未聚焦的草稿';
           const original = window.fetch;
           const sends = [];
@@ -217,7 +217,7 @@ for (const width of [1440, 390]) {
           };
           try {
             for (const repeat of [false, true]) {
-              st.searchEl.dispatchEvent(new KeyboardEvent('keydown', {
+              st.listEl.dispatchEvent(new KeyboardEvent('keydown', {
                 bubbles: true, cancelable: true, altKey: true, key: 'm', code: 'KeyM', repeat
               }));
               await new Promise(resolve => setTimeout(resolve, 100));
@@ -288,6 +288,7 @@ for (const width of [1440, 390]) {
       await t.test('terminal retry follows a recreated iframe', async () => {
         const state = await page.evaluate(() => {
           const pane = getFocusedPaneEl();
+          closeHistoryOverlay(pane);
           const original = pane.querySelector('iframe');
           original.dataset.connectSince = '0';
           updateTerminalConnection(pane);
@@ -306,6 +307,7 @@ for (const width of [1440, 390]) {
       await t.test('late history response cannot recreate a disposed overlay', async () => {
         const exists = await page.evaluate(async () => {
           const pane = getFocusedPaneEl();
+          openHistoryOverlay(pane);
           const original = window.fetch;
           let respond;
           window.fetch = (url, init) => url.startsWith('/history?')

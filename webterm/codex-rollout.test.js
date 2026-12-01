@@ -468,3 +468,41 @@ test('legacy private phases and injected context are excluded from visible histo
   ]));
   assert.deepEqual(result.turns.map(({ prompt, reply }) => [prompt, reply]), [['visible question', 'visible answer']]);
 });
+
+test('a rollout upgraded mid-thread retains previous legacy turn IDs', () => {
+  const legacy = [
+    { type: 'event_msg', payload: { type: 'user_message', message: '旧问题' } },
+    { type: 'event_msg', payload: { type: 'agent_message', message: '旧回复' } },
+    { type: 'event_msg', payload: { type: 'user_message', message: '升级边界的问题' } }
+  ];
+  const modern = (role, id, text) => ({
+    type: 'response_item',
+    payload: { type: 'message', role, id, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] }
+  });
+  const before = parseCodexRollout(jsonl(legacy));
+  const after = parseCodexRollout(jsonl([...legacy,
+    modern('user', 'modern-user', '升级边界的问题'),
+    modern('assistant', 'modern-answer', '现代回复')
+  ]));
+  assert.deepEqual(after.turns.map(t => [t.id, t.prompt, t.reply]), [
+    [before.turns[0].id, '旧问题', '旧回复'],
+    [before.turns[1].id, '升级边界的问题', '现代回复']
+  ]);
+});
+
+test('extracts the latest cumulative usage snapshot once and validates the last context', () => {
+  const usage = (input_tokens, cached_input_tokens, output_tokens, total_tokens = input_tokens + output_tokens) => ({
+    input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens: output_tokens, total_tokens
+  });
+  const snapshot = (total, last) => ({ type: 'event_msg', payload: {type: 'token_count',
+    info: total && {total_token_usage: total, last_token_usage: last} }});
+  const parse = (...events) => parseCodexRollout(events.map(x => JSON.stringify(x)).join('\n')).sessionUsage;
+  const first = snapshot(usage(100, 80, 20), usage(100, 80, 20));
+  const second = snapshot(usage(400, 350, 50), usage(300, 270, 30));
+  assert.deepEqual(parse(first, second, second, snapshot(null)), {
+    totalTokens: 450, inputTokens: 400, cachedInputTokens: 350, uncachedInputTokens: 50,
+    outputTokens: 50, cacheHitRate: 87.5, lastInputTokens: 300, lastCacheHitRate: 90
+  });
+  assert.equal(parse(second, snapshot(usage(400, 350, 50), usage(0, 0, 0, 150)))?.lastInputTokens, undefined);
+  assert.equal(parse(snapshot(usage(30, 50, 10))), undefined);
+});

@@ -1,1 +1,118 @@
-/home/zts/agent-share/工作产出/04-代码脚本/make-film
+#!/usr/bin/env bash
+# make-film — 一条命令：bpy 脚本 → GLB → Chromium 渲帧 → ffmpeg 编码 → film 成片
+#
+#   make-film campfire.py --out out/demo --frames 40 --w 960 --h 540 --title "篝火" --sec 3
+#   make-film astro.py --out out/astro-demo --frames 60 --title "宇航员" --sec 4 \
+#       --look 1.0 --radius 3.6 --key 45 --kx 2.4 --ky -2.4 --kz 3.2 --bloom 0.2 --warm 0.35 --hemi 0.55
+#
+# 每一步打印耗时；任一步失败即退出并回显日志尾部。
+set -euo pipefail
+
+LAB="${FILM_LAB:-$HOME/agent-share/video-lab}"
+BL="${BLENDER:-blender}"
+
+py=""; out=""; frames=60; w=1280; h=720; title=""; sub=""; kicker=""; sec=5
+engine="BLENDER_WORKBENCH"; samples=32; audio=""; aspect="16:9"; extra_glb=()
+check=0; check_ui=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) out="$2"; shift 2 ;;
+    --frames) frames="$2"; shift 2 ;;
+    --w) w="$2"; shift 2 ;;
+    --h) h="$2"; shift 2 ;;
+    --title) title="$2"; shift 2 ;;
+    --sub) sub="$2"; shift 2 ;;
+    --kicker) kicker="$2"; shift 2 ;;
+    --sec) sec="$2"; shift 2 ;;
+    --engine) engine="$2"; shift 2 ;;
+    --samples) samples="$2"; shift 2 ;;
+    --audio) audio="$2"; shift 2 ;;
+    --aspect) aspect="$2"; shift 2 ;;
+    --check) check=1; shift ;;
+    --check-ui) check=1; check_ui=1; shift ;;
+    --look|--radius|--key|--kx|--ky|--kz|--bloom|--exposure|--warm|--hemi)
+      extra_glb+=("$1" "$2"); shift 2 ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    *) py="$1"; shift ;;
+  esac
+done
+
+[ -n "$py" ] || { echo "用法: make-film <scene.py> --out out/名字 [--title …]" >&2; exit 2; }
+[ -f "$py" ] || { echo "找不到脚本: $py" >&2; exit 2; }
+[ -n "$out" ] || { echo "必须给 --out" >&2; exit 2; }
+
+# 先把所有“相对路径”定死成绝对路径：后面会多次 cd，相对路径会指错地方
+LAB="$(realpath -e -- "$LAB")" || { echo "找不到 Remotion 工程: $LAB" >&2; exit 2; }
+export FILM_LAB="$LAB"
+py_abs="$(realpath -e -- "$py")"
+case "$BL" in */*) BL="$(realpath -e -- "$BL")" ;; esac
+if [ -n "$audio" ]; then
+  audio="$(realpath -e -- "$audio")" || { echo "音频不存在: $audio" >&2; exit 2; }
+fi
+
+out_abs="$(realpath -m -- "$out")"
+scene_dir="$out_abs/scene"
+log="$out_abs/blender.log"
+mkdir -p "$scene_dir"
+
+now_ms() { date +%s%3N; }
+stage() { printf '== %s\n' "$1"; }
+
+t_start=$(now_ms)
+
+stage "1/4 Blender 建模与导出 GLB"
+t=$(now_ms)
+if ! (cd -- "$(dirname -- "$py_abs")" && xvfb-run -a -s "-screen 0 ${w}x${h}x24" "$BL" -b --factory-startup \
+      --python "$(basename -- "$py_abs")" -- --out "$scene_dir" --engine "$engine" \
+      --samples "$samples" --res "$w" "$h" >"$log" 2>&1); then
+  echo "Blender 失败，最后 20 行：" >&2; tail -20 "$log" >&2; exit 1
+fi
+glb=""
+for candidate in "$scene_dir"/*.glb; do
+  [ -f "$candidate" ] || continue
+  glb="$candidate"; break
+done
+[ -n "$glb" ] || { echo "Blender 没产出 GLB: $scene_dir" >&2; tail -20 "$log" >&2; exit 1; }
+echo "   GLB: $glb ($(( $(now_ms) - t ))ms)"
+
+stage "2/4 Chromium 渲 $frames 帧 ${w}×${h}"
+t=$(now_ms)
+cd -- "$LAB"
+node glb-render.mjs "$glb" --out "$out_abs/glb" --frames "$frames" --w "$w" --h "$h" \
+  "${extra_glb[@]}" > "$out_abs/glb-render.json"
+python3 - "$out_abs/glb-render.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(f"   perFrame {d['perFrameMs']}ms · {d['fps']}fps · load {d['loadMs']}ms · errors {len(d['errors'])}")
+PY
+echo "   渲染总耗时 $(( $(now_ms) - t ))ms"
+
+stage "3/4 ffmpeg 编码"
+t=$(now_ms)
+ffmpeg -y -loglevel error -framerate 30 -i "$out_abs/glb/frames/f%04d.png" \
+  -c:v libx264 -preset slow -crf 18 -pix_fmt yuv420p -movflags +faststart "$out_abs/orbit.mp4"
+echo "   $out_abs/orbit.mp4 ($(du -h "$out_abs/orbit.mp4" | cut -f1), $(( $(now_ms) - t ))ms)"
+
+stage "4/4 film 成片"
+t=$(now_ms)
+default_title="$(basename -- "$out_abs")"
+film_args=(--title "${title:-$default_title}" --sec "$sec" --out "$out_abs/film.mp4")
+[ -n "$sub" ] && film_args+=(--sub "$sub")
+[ -n "$kicker" ] && film_args+=(--kicker "$kicker")
+[ -n "$audio" ] && film_args+=(--audio "$audio")
+film_args+=(--aspect "$aspect")
+film "$out_abs/orbit.mp4" "${film_args[@]}" | tail -1
+echo "   $out_abs/film.mp4 ($(du -h "$out_abs/film.mp4" | cut -f1), $(( $(now_ms) - t ))ms)"
+
+total=$(( ($(now_ms) - t_start) / 1000 ))
+printf '== 完成，总计 %ss → %s\n' "$total" "$out_abs/film.mp4"
+
+if [ "$check" = 1 ]; then
+  stage "额外：preflight 自检（不计入四段）"
+  if [ "$check_ui" = 1 ]; then
+    preflight --film "$out_abs/film.mp4" --ui
+  else
+    preflight --film "$out_abs/film.mp4"
+  fi
+fi

@@ -8,6 +8,8 @@ const zlib = require('zlib');
 const { execFile, spawn } = require('child_process');
 const { parseTerminalHistory, parseNativeMenu } = require('./history-parser');
 const readCodexHistory = require('./codex-history').createCodexHistoryReader();
+const readClaudeHistory = require('./claude-history').createClaudeHistoryReader();
+const readAgySessionUsage = require('./agy-session-usage').createAgySessionUsageReader();
 
 const { loadConfig, readPrivateConfig } = require('./runtime-config');
 const { allowsSource, clientIp, requestOrigin, requestTarget, validSession, validTtyTarget } = require('./request-policy');
@@ -24,6 +26,7 @@ const origins = new Set(process.env.WEBTERM_ORIGINS?.split(',') || privateConfig
 const AUTH_BUF = Buffer.from('Basic ' + Buffer.from(USER + ':' + password).toString('base64'));
 const ROOT = __dirname;
 const INDEX_PATH = path.join(ROOT, 'index.html');
+const INLINE_PREDICT_PATH = path.join(ROOT, 'inline-predict.js');
 const PASTE_DIR = path.join(os.homedir(), 'agent-share', 'pastes');
 const UPLOAD_DIR = path.join(os.homedir(), 'agent-share', 'uploads');
 const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
@@ -132,27 +135,42 @@ const sseClients = new Set();
 const MAX_EVENT_CLIENTS = 32;
 let indexVer = '';
 let lastMtime = 0;
+let lastPredictorVer = '';
 
 function calcVer(buf) {
   return crypto.createHash('sha1').update(buf).digest('hex').slice(0, 12);
+}
+
+function inlinePredictVer() {
+  try { return calcVer(fs.readFileSync(INLINE_PREDICT_PATH)); }
+  catch (e) { return 'unavailable'; }
+}
+
+function pageVer(buf, predictorVer = inlinePredictVer()) {
+  return calcVer(Buffer.concat([buf, Buffer.from(TTY_PATCH_SNIPPET), Buffer.from(predictorVer)]));
+}
+
+function writeSseSafe(res, msg) {
+  if (res.destroyed || res.writableEnded || res.writableNeedDrain) return;
+  try { res.write(msg); } catch (e) { sseClients.delete(res); try { res.destroy(); } catch {} }
 }
 
 function refreshIndexVer(notify = true) {
   try {
     const st = fs.statSync(INDEX_PATH);
     if (st.size === 0) return;
-    if (notify && st.mtimeMs === lastMtime && indexVer) return;
+    const predictorVer = inlinePredictVer();
+    if (notify && st.mtimeMs === lastMtime && predictorVer === lastPredictorVer && indexVer) return;
     const buf = fs.readFileSync(INDEX_PATH);
     if (!buf.length) return;
-    const next = calcVer(Buffer.concat([buf, Buffer.from(TTY_PATCH_SNIPPET)]));
+    const next = pageVer(buf, predictorVer);
     lastMtime = st.mtimeMs;
+    lastPredictorVer = predictorVer;
     if (next !== indexVer) {
       indexVer = next;
       if (notify) {
         const msg = 'data: ' + indexVer + '\n\n';
-        for (const res of sseClients) {
-          if (!res.writableNeedDrain) res.write(msg);
-        }
+        for (const res of [...sseClients]) writeSseSafe(res, msg);
       }
     }
   } catch (e) {}
@@ -161,17 +179,15 @@ function refreshIndexVer(notify = true) {
 let watchTimer = null;
 try {
   const indexWatcher = fs.watch(ROOT, (_, name) => {
-    if (name && name !== 'index.html') return;
+    if (name && name !== 'index.html' && name !== 'inline-predict.js') return;
     clearTimeout(watchTimer);
     watchTimer = setTimeout(() => refreshIndexVer(true), 80);
   });
   indexWatcher.on('error', () => indexWatcher.close());
 } catch (e) {}
-setInterval(() => refreshIndexVer(true), 2000).unref();
+setInterval(() => refreshIndexVer(true), 5000).unref();
 setInterval(() => {
-  for (const res of sseClients) {
-    if (!res.writableNeedDrain) res.write(': ping\n\n');
-  }
+  for (const res of [...sseClients]) writeSseSafe(res, ': ping\n\n');
 }, 25000).unref();
 
 let indexHtmlCache = { ver: '', rawBuf: null, gzBuf: null };
@@ -184,15 +200,16 @@ function serveIndex(req, res) {
       'Vary': 'Accept-Encoding'
     };
     if (useGzip) headers['Content-Encoding'] = 'gzip';
+    headers['Content-Length'] = String((useGzip ? entry.gzBuf : entry.rawBuf).length);
     res.writeHead(200, headers);
-    res.end(useGzip ? entry.gzBuf : entry.rawBuf);
+    res.end(req.method === 'HEAD' ? undefined : (useGzip ? entry.gzBuf : entry.rawBuf));
   };
   if (indexVer && indexHtmlCache.ver === indexVer && indexHtmlCache.rawBuf) {
     return sendCached(indexHtmlCache);
   }
   fs.readFile(INDEX_PATH, 'utf8', (e, html) => {
     if (e) { res.writeHead(500); return res.end('index missing'); }
-    const ver = calcVer(Buffer.concat([Buffer.from(html), Buffer.from(TTY_PATCH_SNIPPET)]));
+    const ver = pageVer(Buffer.from(html));
     indexVer = ver;
     const body = html.replace('</head>', '<meta name="wt-ver" content="' + ver + '">\n</head>');
     const rawBuf = Buffer.from(body, 'utf8');
@@ -214,11 +231,37 @@ function handleEvents(req, res) {
   res.write('retry: 1500\n');
   res.write('data: ' + indexVer + '\n\n');
   sseClients.add(res);
-  res.once('close', () => sseClients.delete(res));
+  const cleanup = () => sseClients.delete(res);
+  res.once('close', cleanup);
+  res.once('error', cleanup);
 }
 
-const TTY_THEME_STYLE = '<style id="wt-tokyo-style">html,body,.terminal,.xterm,.xterm-viewport,.xterm-screen{background:transparent!important;background-color:transparent!important}</style>';
-const TTY_PATCH_SNIPPET = TTY_THEME_STYLE + '<script>(function(){function isVis(){return !document.hidden&&window.innerWidth>=100&&window.innerHeight>=60;}var NativeSocket=window.WebSocket;window.WebSocket=class extends NativeSocket{constructor(...args){super(...args);window.__wtSocket=this;window.__wtClosedAt=0;this.addEventListener("close",function(){window.__wtClosedAt=Date.now();});}send(data){try{if(!isVis()){var txt="";if(typeof data==="string"&&data[0]==="1")txt=data.slice(1);else if(data instanceof Uint8Array&&data[0]===49)txt=new TextDecoder().decode(data.subarray(1));else if(data instanceof ArrayBuffer){var u=new Uint8Array(data);if(u[0]===49)txt=new TextDecoder().decode(u.subarray(1));}if(txt){var r=JSON.parse(txt);if(r&&((r.columns|0)<20||(r.rows|0)<4))return;}}}catch(e){}return super.send(data);}};document.addEventListener("click",function(e){var el=e.target;if(el&&el.textContent&&el.textContent.indexOf("Reconnect")!==-1){location.reload();}},true);document.addEventListener("visibilitychange",function(){if(isVis()&&window.__wtSocket&&window.__wtSocket.readyState>=2){location.reload();}});window.addEventListener("pageshow",function(){if(isVis()&&window.__wtSocket&&window.__wtSocket.readyState>=2){location.reload();}});var TOKYO={background:"rgba(0,0,0,0)",foreground:"#f1ece3",cursor:"#ee9833",cursorAccent:"#0a0a0c",selectionBackground:"rgba(238,152,51,0.28)",black:"#0a0a0c",red:"#e2708f",green:"#98b88c",yellow:"#ee9833",blue:"#83b8ca",magenta:"#b8a1c9",cyan:"#cbb38f",white:"#d8d2c7",brightBlack:"#5b6064",brightRed:"#e2708f",brightGreen:"#98b88c",brightYellow:"#ee9833",brightBlue:"#83b8ca",brightMagenta:"#b8a1c9",brightCyan:"#cbb38f",brightWhite:"#f1ece3"};var o=EventTarget.prototype.addEventListener;EventTarget.prototype.addEventListener=function(t,l,p){if(t==="beforeunload")return;return o.call(this,t,l,p);};var jp=JSON.parse;JSON.parse=function(s,r){var v=jp.call(this,s,r);if(v&&typeof v==="object"&&!Array.isArray(v)&&("rendererType" in v||"disableLeaveAlert" in v)){v.rendererType="dom";v.scrollback=600;v.disableLeaveAlert=true;v.macOptionClickForcesSelection=true;v.macOptionIsMeta=true;v.allowTransparency=true;v.theme=TOKYO;}return v;};function cleanTxt(txt){return String(txt||"").replace(/[ \\t]+(?=\\r?\\n|$)/g,"");}function copyFallback(txt,silent){txt=cleanTxt(txt);if(!txt)return false;var ok=false;try{var ta=document.createElement("textarea");ta.value=txt;ta.setAttribute("readonly","");ta.style.cssText="position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none";document.body.appendChild(ta);ta.focus({preventScroll:true});ta.select();ta.setSelectionRange(0,txt.length);ok=document.execCommand("copy");document.body.removeChild(ta);}catch(e){}try{if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(txt).catch(function(){});}catch(e){}try{if(window.term&&window.term.focus)window.term.focus();}catch(e){}if(ok&&!silent){try{if(window.parent&&window.parent.wtNotifyCopy)window.parent.wtNotifyCopy(txt.length);}catch(e){}}return ok;}window.__wtCopyText=copyFallback;var pt=setInterval(function(){var t=window.term;if(t&&t.options){t.options.allowTransparency=true;t.options.macOptionIsMeta=true;t.options.theme=TOKYO;}var ss=t&&t._core&&t._core._selectionService;if(ss){if(!ss.__wtPatched){ss.__wtPatched=true;ss.shouldForceSelection=function(e){return !e.ctrlKey;};}clearInterval(pt);}},50);setTimeout(function(){clearInterval(pt);},15000);document.addEventListener("copy",function(e){var t=window.term;if(t&&t.hasSelection&&t.hasSelection()){var txt=cleanTxt(t.getSelection());if(txt&&e.clipboardData){e.clipboardData.setData("text/plain",txt);e.preventDefault();try{if(window.parent&&window.parent.wtNotifyCopy)window.parent.wtNotifyCopy(txt.length);}catch(err){}}}},true);window.addEventListener("mouseup",function(e){if(e.button!==0||e.ctrlKey)return;var t=window.term;if(t&&t.hasSelection&&t.hasSelection()){var txt=t.getSelection();if(txt)copyFallback(txt,false);}});window.addEventListener("keydown",function(e){var isC=(e.code==="KeyC"||(e.key&&e.key.toLowerCase()==="c"));var isCopy=((e.metaKey&&!e.ctrlKey&&!e.altKey&&!e.shiftKey)||(e.ctrlKey&&e.shiftKey&&!e.metaKey&&!e.altKey))&&isC;if(!isCopy)return;var t=window.term;if(t&&t.hasSelection&&t.hasSelection()){var txt=t.getSelection();if(txt){copyFallback(txt,false);e.preventDefault();e.stopPropagation();}}},true);})();</script>';
+const TTY_THEME_STYLE = '<meta name="color-scheme" content="dark"><style id="wt-tokyo-style">html,body{color-scheme:dark;background:#0a0a0c!important;background-color:#0a0a0c!important}html.wt-embedded,html.wt-embedded body,html.wt-embedded .terminal,html.wt-embedded .xterm,html.wt-embedded .xterm-viewport,html.wt-embedded .xterm-screen{background:transparent!important;background-color:transparent!important}</style><script>(function(){try{if(window.self!==window.top)document.documentElement.classList.add("wt-embedded");}catch(e){document.documentElement.classList.add("wt-embedded");}})();</script>';
+const TTY_FONT_NAME = 'Webterm Nerd Mono';
+const TTY_FONT_FILE = 'jetbrains-mono-nl-nerd-3.5.1.woff2';
+const TTY_FONT_URL = '/fonts/' + TTY_FONT_FILE;
+
+function installTerminalFont(face) {
+  const family = '"' + face + '", Menlo, Consolas, monospace';
+  if (!document.fonts) return;
+  document.fonts.load('15px "' + face + '"').then(fonts => {
+    if (!fonts.length) return;
+    window.__wtTerminalFontFamily = family;
+    const term = window.term;
+    if (!term?.options || term.options.fontFamily === family) return;
+    // A changed xterm option remeasures the cell with the now-loaded face.
+    term.options.fontFamily = family;
+    if (!document.hidden && window.innerWidth >= 100 && window.innerHeight >= 60) term.fit?.();
+  }).catch(() => {});
+}
+
+const TTY_FONT_SNIPPET =
+  `<link rel="preload" href="${TTY_FONT_URL}" as="font" type="font/woff2" crossorigin>` +
+  `<style>@font-face{font-family:"${TTY_FONT_NAME}";src:url("${TTY_FONT_URL}") format("woff2");font-display:swap}` +
+  '@media(pointer:coarse){.xterm .xterm-helper-textarea{font-size:16px!important}}</style>' +
+  `<script>(${installTerminalFont.toString()})(${JSON.stringify(TTY_FONT_NAME)});</script>`;
+
+const TTY_PATCH_SNIPPET = TTY_THEME_STYLE + TTY_FONT_SNIPPET + '<script>(function(){function isVis(){return !document.hidden&&window.innerWidth>=100&&window.innerHeight>=60;}function readSavedFontSize(){try{var n=Number(localStorage.getItem("wt_term_fs"));return (n>=11&&n<=22)?n:0;}catch(e){return 0;}}function encodeUtf8(str){if(typeof TextEncoder!=="undefined")return new TextEncoder().encode(str);var a=[];for(var i=0;i<str.length;i++)a.push(str.charCodeAt(i)&255);return new Uint8Array(a);}var NativeSocket=window.WebSocket;window.WebSocket=class extends NativeSocket{constructor(...args){super(...args);window.__wtSocket=this;window.__wtClosedAt=0;window.__wtLastRxAt=Date.now();this.__wtFirstResize=false;this.__wtResizeSeq=0;this.addEventListener("open",function(){window.__wtLastRxAt=Date.now();});this.addEventListener("message",function(){window.__wtLastRxAt=Date.now();});this.addEventListener("close",function(){window.__wtClosedAt=Date.now();});}send(data){try{var isStr=typeof data==="string";var bytes=null;if(!isStr){if(ArrayBuffer.isView(data))bytes=new Uint8Array(data.buffer,data.byteOffset,data.byteLength);else if(data&&data.byteLength!==undefined&&Object.prototype.toString.call(data)==="[object ArrayBuffer]")bytes=new Uint8Array(data);}var first=isStr?data.charCodeAt(0):(bytes&&bytes.length?bytes[0]:-1);if(first===123){var initTxt=isStr?data:new TextDecoder().decode(bytes);var initObj=JSON.parse(initTxt);if(initObj&&typeof initObj==="object"&&"AuthToken" in initObj&&("columns" in initObj||"rows" in initObj)){var ic=initObj.columns|0,ir=initObj.rows|0;if(isVis()&&ic>=20&&ir>=4){window.__wtLastGoodCols=ic;window.__wtLastGoodRows=ir;}else{initObj.columns=window.__wtLastGoodCols||80;initObj.rows=window.__wtLastGoodRows||24;var fixed=JSON.stringify(initObj);return super.send(isStr?fixed:encodeUtf8(fixed));}}}if(first===49){var txt=isStr?data.slice(1):new TextDecoder().decode(bytes.subarray(1));if(txt){var r=JSON.parse(txt);if(r&&((r.columns|0)<20||(r.rows|0)<4||!isVis()))return;if(r&&r.columns&&r.rows){window.__wtLastGoodCols=r.columns|0;window.__wtLastGoodRows=r.rows|0;if(!this.__wtFirstResize){this.__wtFirstResize=true;return super.send(data);}var self=this,seq=++this.__wtResizeSeq;setTimeout(function(){if(seq===self.__wtResizeSeq&&self.readyState===1&&isVis()){try{NativeSocket.prototype.send.call(self,data);}catch(e){}}},100);return;}}}}catch(e){}return super.send(data);}};document.addEventListener("click",function(e){if(!window.__wtSocket||window.__wtSocket.readyState<2)return;var el=e.target;var txt=el&&el.textContent?el.textContent.trim():"";if(txt&&txt.length<=60&&txt.indexOf("Reconnect")!==-1){location.reload();}},true);document.addEventListener("visibilitychange",function(){if(isVis()&&window.__wtSocket&&window.__wtSocket.readyState>=2){location.reload();}});window.addEventListener("pageshow",function(){if(isVis()&&window.__wtSocket&&window.__wtSocket.readyState>=2){location.reload();}});var TOKYO={background:"rgba(0,0,0,0)",foreground:"#e7e5e0",cursor:"#c89862",cursorAccent:"#0c0c0e",selectionBackground:"rgba(200,152,98,0.28)",black:"#0c0c0e",red:"#c4707e",green:"#7ea686",yellow:"#c89862",blue:"#7aa6b8",magenta:"#a994bc",cyan:"#b8a68c",white:"#cfccc4",brightBlack:"#5c5a55",brightRed:"#d18390",brightGreen:"#92b89a",brightYellow:"#d4a874",brightBlue:"#8db6c7",brightMagenta:"#baa7cc",brightCyan:"#c7b69d",brightWhite:"#f2f0ec"};var o=EventTarget.prototype.addEventListener;EventTarget.prototype.addEventListener=function(t,l,p){if(t==="beforeunload")return;return o.call(this,t,l,p);};var jp=JSON.parse;JSON.parse=function(s,r){var v=jp.call(this,s,r);if(v&&typeof v==="object"&&!Array.isArray(v)&&("rendererType" in v||"disableLeaveAlert" in v)){v.rendererType="dom";if(window.__wtTerminalFontFamily)v.fontFamily=window.__wtTerminalFontFamily;var fs=0;try{fs=Number(localStorage.getItem("wt_term_fs"))||0;}catch(e){}if(fs>=11&&fs<=22)v.fontSize=fs;v.lineHeight=1.18;v.scrollback=2000;v.scrollOnUserInput=true;v.fastScrollModifier="alt";v.disableLeaveAlert=true;v.macOptionClickForcesSelection=true;v.macOptionIsMeta=true;v.allowTransparency=true;v.theme=TOKYO;}return v;};function cleanTxt(txt){return String(txt||"").replace(/[ \\t]+(?=\\r?\\n|$)/g,"");}function copyViaTa(txt){var ok=false;try{var ta=document.createElement("textarea");ta.value=txt;ta.setAttribute("readonly","");ta.style.cssText="position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none";document.body.appendChild(ta);ta.focus({preventScroll:true});ta.select();ta.setSelectionRange(0,txt.length);ok=document.execCommand("copy");document.body.removeChild(ta);}catch(e){}try{if(window.term&&window.term.focus)window.term.focus();}catch(e){}return ok;}function notifyCopied(len,silent){if(silent)return;try{if(window.parent&&window.parent.wtNotifyCopy)window.parent.wtNotifyCopy(len);}catch(e){}}function copyFallback(txt,silent){txt=cleanTxt(txt);if(!txt)return false;if(navigator.clipboard&&navigator.clipboard.writeText){try{var p=navigator.clipboard.writeText(txt);if(p&&p.then){p.then(function(){notifyCopied(txt.length,silent);},function(){if(copyViaTa(txt))notifyCopied(txt.length,silent);});return true;}}catch(e){}}var ok=copyViaTa(txt);if(ok)notifyCopied(txt.length,silent);return ok;}window.__wtCopyText=copyFallback;var pt=setInterval(function(){var t=window.term;if(t&&t.options){t.options.allowTransparency=true;t.options.macOptionIsMeta=true;t.options.lineHeight=1.18;t.options.scrollOnUserInput=true;t.options.theme=TOKYO;var fs=readSavedFontSize();if(fs)t.options.fontSize=fs;}var ss=t&&t._core&&t._core._selectionService;if(ss){if(!ss.__wtPatched){ss.__wtPatched=true;ss.shouldForceSelection=function(e){return !e.ctrlKey;};}clearInterval(pt);}},50);setTimeout(function(){clearInterval(pt);},15000);document.addEventListener("copy",function(e){var t=window.term;if(t&&t.hasSelection&&t.hasSelection()){var txt=cleanTxt(t.getSelection());if(txt&&e.clipboardData){e.clipboardData.setData("text/plain",txt);e.preventDefault();notifyCopied(txt.length,false);}}},true);var downX=0,downY=0,hadDown=false;window.addEventListener("mousedown",function(e){if(e.button!==0||e.ctrlKey){hadDown=false;return;}hadDown=true;downX=e.clientX;downY=e.clientY;},true);window.addEventListener("mouseup",function(e){if(!hadDown||e.button!==0||e.ctrlKey){hadDown=false;return;}hadDown=false;var moved=Math.hypot(e.clientX-downX,e.clientY-downY)>=3;if(!moved&&e.detail<2)return;var t=window.term;if(t&&t.hasSelection&&t.hasSelection()){var txt=t.getSelection();if(txt)copyFallback(txt,false);}});window.addEventListener("keydown",function(e){var isZoom=(e.metaKey||e.ctrlKey)&&!e.altKey&&(e.key==="="||e.key==="+"||e.key==="-"||e.key==="0");if(isZoom&&window.term&&window.term.options){e.preventDefault();e.stopPropagation();var cur=Number(window.term.options.fontSize)||15;var next=e.key==="0"?15:Math.max(11,Math.min(22,cur+(e.key==="-"?-1:1)));if(next!==cur){window.term.options.fontSize=next;try{localStorage.setItem("wt_term_fs",String(next));}catch(err){}try{window.term.fit&&window.term.fit();}catch(err){}}try{if(window.parent&&window.parent.toast)window.parent.toast("终端字号 "+next+"px");}catch(err){}return;}var isC=(e.code==="KeyC"||(e.key&&e.key.toLowerCase()==="c"));var isCopy=((e.metaKey&&!e.ctrlKey&&!e.altKey&&!e.shiftKey)||(e.ctrlKey&&e.shiftKey&&!e.metaKey&&!e.altKey))&&isC;if(!isCopy)return;var t=window.term;if(t&&t.hasSelection&&t.hasSelection()){var txt=t.getSelection();if(txt){copyFallback(txt,false);e.preventDefault();e.stopPropagation();}}},true);})();</script>';
 
 refreshIndexVer(false);
 
@@ -227,10 +270,36 @@ const ttyHeaders = ['accept', 'accept-encoding', 'accept-language', 'user-agent'
   'sec-websocket-protocol', 'sec-websocket-extensions'];
 
 function proxyHttp(req, res) {
+  const pathOnly = req.url.split('?')[0];
+  const isTtyHtml = pathOnly !== '/tty/token';
+  const wantsGzip = /\bgzip\b/i.test(String(req.headers && req.headers['accept-encoding'] || ''));
+  const sendPatchedHtml = (statusCode, baseHeaders, html, gzBuf) => {
+    const outHeaders = Object.assign({}, baseHeaders);
+    delete outHeaders['content-length'];
+    outHeaders['cache-control'] = 'no-store';
+    outHeaders['vary'] = 'Accept-Encoding';
+    if (wantsGzip && gzBuf) {
+      outHeaders['content-encoding'] = 'gzip';
+      outHeaders['content-length'] = String(gzBuf.length);
+      res.writeHead(statusCode, outHeaders);
+      res.end(req.method === 'HEAD' ? undefined : gzBuf);
+    } else {
+      delete outHeaders['content-encoding'];
+      res.writeHead(statusCode, outHeaders);
+      res.end(req.method === 'HEAD' ? undefined : html);
+    }
+  };
+  if (isTtyHtml && (req.method === 'GET' || req.method === 'HEAD') && (pathOnly === '/tty/' || pathOnly === '/tty')) {
+    const ver = inlinePredictVer();
+    const cached = proxyHttp._htmlCache;
+    if (cached && cached.ver === ver && (Date.now() - cached.at) < 30000) {
+      sendPatchedHtml(cached.statusCode, cached.headers, cached.html, cached.gzBuf);
+      return;
+    }
+  }
   const headers = Object.fromEntries(ttyHeaders.filter(key => req.headers[key]).map(key => [key, req.headers[key]]));
   headers['x-auth-user'] = USER;
   headers['host'] = TTY_HOST + ':' + TTY_PORT;
-  const isTtyHtml = req.url.split('?')[0] !== '/tty/token';
   if (isTtyHtml) headers['accept-encoding'] = 'identity';
   const up = http.request({ host: TTY_HOST, port: TTY_PORT, path: req.url, method: req.method, headers }, r => {
     delete r.headers['set-cookie'];
@@ -247,12 +316,14 @@ function proxyHttp(req, res) {
         chunks.push(chunk);
       });
       r.on('end', () => {
-        const html = Buffer.concat(chunks).toString('utf8').replace('<head>', '<head>' + TTY_PATCH_SNIPPET);
-        const outHeaders = Object.assign({}, r.headers);
-        delete outHeaders['content-length'];
-        outHeaders['cache-control'] = 'no-store';
-        res.writeHead(r.statusCode, outHeaders);
-        res.end(html);
+        const ver = inlinePredictVer();
+        const html = Buffer.concat(chunks).toString('utf8').replace('<head>', '<head>' + TTY_PATCH_SNIPPET + '<script src="/inline-predict.js?v=' + ver + '" defer></script>');
+        let gzBuf = null;
+        try { if (typeof zlib !== 'undefined' && zlib.gzipSync) gzBuf = zlib.gzipSync(Buffer.from(html, 'utf8'), { level: 6 }); } catch (e) {}
+        if (pathOnly === '/tty/' || pathOnly === '/tty') {
+          proxyHttp._htmlCache = { ver, at: Date.now(), statusCode: r.statusCode, headers: Object.assign({}, r.headers), html, gzBuf };
+        }
+        sendPatchedHtml(r.statusCode, r.headers, html, gzBuf);
       });
       return;
     }
@@ -402,6 +473,7 @@ async function prune() {
 function handleClose(req, res) {
   const sess = new URL(req.url, 'http://x').searchParams.get('s');
   if (!validSession(sess)) return sendJson(res, 400, { error: 'invalid session' });
+  sessionBannerCache.delete(sess);
   execFile('/usr/bin/tmux', ['-L', 'wt', 'kill-session', '-t', '=wt-' + sess], { timeout: 1200 }, err => {
     if (err) return sendJson(res, 404, { error: 'session not available' });
     sendJson(res, 200, { killed: sess });
@@ -439,18 +511,30 @@ function enqueueTerminalSend(target, res, run, finish) {
 }
 
 let sendSeq = 0;
-function tmuxPasteText(target, text, cb) {
+function tmuxPasteText(target, text, cb, sendEnter = true) {
   const bufName = 'wt_send_' + process.pid + '_' + (++sendSeq);
   const loader = spawn('/usr/bin/tmux', ['-L', 'wt', 'load-buffer', '-b', bufName, '-'], { stdio: ['pipe', 'ignore', 'pipe'] });
   let errOut = '';
   loader.stderr.on('data', d => { if (errOut.length < 4096) errOut += d.toString().slice(0, 4096 - errOut.length); });
   let loadError;
-  const loadTimeout = setTimeout(() => loader.kill(), 3000);
-  loader.on('error', err => { loadError = err; });
+  let settled = false;
+  const finish = err => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(loadTimeout);
+    cb(err);
+  };
+  const loadTimeout = setTimeout(() => {
+    loadError = loadError || new Error('tmux load-buffer timed out');
+    try { loader.kill(); } catch {}
+    finish(loadError);
+  }, 3000);
+  loader.on('error', err => { loadError = err; finish(err); });
   loader.stdin.on('error', err => { loadError = err; });
   loader.on('close', code => {
+    if (settled) return;
     clearTimeout(loadTimeout);
-    if (code !== 0) return cb(loadError || new Error(errOut.trim() || ('tmux load-buffer exit ' + code)));
+    if (code !== 0) return finish(loadError || new Error(errOut.trim() || ('tmux load-buffer exit ' + code)));
     execFile(
       '/usr/bin/tmux',
       ['-L', 'wt', 'paste-buffer', '-p', '-r', '-d', '-b', bufName, '-t', target],
@@ -458,28 +542,54 @@ function tmuxPasteText(target, text, cb) {
       (err2) => {
         if (err2) {
           execFile('/usr/bin/tmux', ['-L', 'wt', 'delete-buffer', '-b', bufName], { timeout: 1200 }, () => {});
-          return cb(err2);
+          return finish(err2);
         }
+        if (!sendEnter) return finish(null);
         setTimeout(() => {
-          execFile('/usr/bin/tmux', ['-L', 'wt', 'send-keys', '-t', target, 'Enter'], { timeout: 3000 }, cb);
+          execFile('/usr/bin/tmux', ['-L', 'wt', 'send-keys', '-t', target, 'Enter'], { timeout: 3000 }, finish);
         }, 70);
       }
     );
   });
-  loader.stdin.end(Buffer.from(text, 'utf8'));
+  try { loader.stdin.end(Buffer.from(text, 'utf8')); }
+  catch (err) { finish(err); }
 }
 
 function handleScreen(req, res) {
   const sess = new URL(req.url, 'http://x').searchParams.get('s') || '';
   if (!validSession(sess)) return sendJson(res, 400, {error:'invalid session'});
-  execFile('/usr/bin/tmux', ['-L','wt','display-message','-t','=wt-'+sess+':','-p','__WT_META__\t#{pane_current_command}\t#{pane_title}', ';','capture-pane','-t','=wt-' + sess + ':','-e','-p','-J'], {timeout:2000,maxBuffer:1024*1024}, (err, text) => {
+  const revision = nextCaptureRevision();
+  execFile('/usr/bin/tmux', ['-L','wt','display-message','-t','=wt-'+sess+':','-p','__WT_META__\t#{pane_current_command}\t#{pane_title}\t#{pane_pid}', ';','capture-pane','-t','=wt-' + sess + ':','-e','-p','-J'], {timeout:2000,maxBuffer:1024*1024}, (err, text) => {
     if (err) return sendJson(res, 404, {error:'session not available'});
     const raw=String(text || ''), nl=raw.indexOf('\n');
     const metaLine = nl >= 0 ? raw.slice(0, nl) : raw;
-    const [cmd,title]=metaLine.replace('__WT_META__\t','').split('\t');
-    const screen=(nl >= 0 ? raw.slice(nl+1) : '').trimEnd(), parsed=parseTerminalHistory(screen,cmd,{paneTitle:title}), agent=detectActiveAgent(cmd,title)||parsed.agent;
-    sendJson(res, 200, {text:screen, menuActive:parsed.menuActive, menuCloseKey:parsed.menuCloseKey||'\x1b', nativeMenu:parseNativeMenu(screen,agent)});
+    const [cmd,title,panePid]=metaLine.replace('__WT_META__\t','').split('\t');
+    const screen = (nl >= 0 ? raw.slice(nl + 1) : '').trimEnd();
+    const agent = detectActiveAgent(cmd, title) || (typeof detectAgentUnderPid === 'function' ? detectAgentUnderPid(panePid) : '');
+    // A command displaying old Agent output must not expose interactive controls.
+    const parsed = agent ? parseTerminalHistory(screen, agent) : null;
+    const nativeMenu = agent ? parseNativeMenu(screen, agent) : null;
+    sendJson(res, 200, {
+      revision, text: screen, menuActive: nativeMenu?.title || parsed?.menuActive || '',
+      menuCloseKey: parsed?.menuCloseKey || '\x1b', nativeMenu,
+      taskState: parsed?.taskState || ''
+    });
   });
+}
+
+const TMUX_RAW_KEYS = {
+  A: 'Up', B: 'Down', C: 'Right', D: 'Left',
+  '5~': 'PageUp', '6~': 'PageDown'
+};
+const TMUX_CONTROL_KEYS = {
+  '\x1b': 'Escape', '\x03': 'C-c', '\x7f': 'BSpace', '\t': 'Tab', '\r': 'Enter', ' ': 'Space'
+};
+
+function tmuxKeysForRaw(raw) {
+  if (Object.hasOwn(TMUX_CONTROL_KEYS, raw)) return [TMUX_CONTROL_KEYS[raw]];
+  const keys = Array.from(raw.matchAll(/\x1b(?:[\[O]([ABCD])|\[([56]~))/g));
+  if (!keys.length || keys.map(key => key[0]).join('') !== raw) return null;
+  return keys.map(key => TMUX_RAW_KEYS[key[1] || key[2]]);
 }
 
 function handleSend(req, res) {
@@ -542,30 +652,155 @@ function handleSend(req, res) {
 
     enqueueTerminalSend(target, res, complete => {
       if (body && typeof body.raw === 'string' && body.raw.length) {
-        if (body.raw === '\x1b') {
-          return execFile('/usr/bin/tmux', ['-L', 'wt', 'send-keys', '-t', target, 'Escape'], { timeout: 3000 }, complete);
-        }
-        if (body.raw === '\x03') {
-          return execFile('/usr/bin/tmux', ['-L', 'wt', 'send-keys', '-t', target, 'C-c'], { timeout: 3000 }, complete);
-        }
+        // tmux encodes these according to the target pane's cursor-key mode.
+        const keys = tmuxKeysForRaw(body.raw);
+        if (keys) return execFile('/usr/bin/tmux', ['-L', 'wt', 'send-keys', '-t', target, ...keys], { timeout: 3000 }, complete);
         const hex = Array.from(Buffer.from(body.raw, 'utf8')).map(b => b.toString(16).padStart(2, '0'));
         return execFile('/usr/bin/tmux', ['-L', 'wt', 'send-keys', '-t', target, '-H', ...hex], { timeout: 3000 }, complete);
       }
 
       const text = String((body && body.text) || '').replace(/\r\n?/g, '\n');
+      const sendEnter = body?.enter !== false;
       if (!text) {
+        if (!sendEnter) return complete(null);
         return execFile('/usr/bin/tmux', ['-L', 'wt', 'send-keys', '-t', target, 'Enter'], { timeout: 3000 }, complete);
       }
-      tmuxPasteText(target, text, complete);
+      tmuxPasteText(target, text, complete, sendEnter);
     }, finish);
   });
 }
 
 const sessionBannerCache = new Map();
 const captureInFlight = new Map();
+const sessionHistoryState = new Map();
+let lastCaptureRevision = 0;
+
+function nextCaptureRevision() {
+  lastCaptureRevision = Math.max(Date.now(), lastCaptureRevision + 1);
+  return lastCaptureRevision;
+}
+
+async function foregroundProcessKey(panePid) {
+  if (!/^\d+$/.test(panePid)) return '';
+  const statFields = async pid => {
+    const stat = await fs.promises.readFile('/proc/' + pid + '/stat', 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  };
+  try {
+    const pane = await statFields(panePid);
+    const foreground = pane[5]; // tpgid
+    if (!/^\d+$/.test(foreground) || foreground === '0') return '';
+    const process = foreground === panePid ? pane : await statFields(foreground);
+    return foreground + ':' + process[19]; // PID and starttime
+  } catch { return ''; }
+}
+
+function reconcileTerminalTurns(state, turns, menuActive, runningAgent = '') {
+  const previous = state.terminalTurns || [];
+  if (menuActive && turns.length < previous.length) return previous;
+  if (!turns.length && previous.length && runningAgent && state.lastRunningAgent === runningAgent) {
+    state.emptyCaptureStreak = (state.emptyCaptureStreak || 0) + 1;
+    if (state.emptyCaptureStreak < 3) return previous;
+    state.terminalTurns = [];
+    return [];
+  }
+  state.emptyCaptureStreak = 0;
+  state.lastRunningAgent = runningAgent;
+  const prompts = turns.map(terminalTurnPrompt);
+  const previousPrompts = previous.map(terminalTurnPrompt);
+  // Match the longest surviving run when tmux drops scrollback or renumbers it.
+  let startOfMatch = 0, matched = 0, exactReplies = 0;
+  for (let start = 0; start < previous.length; start++) {
+    if (previousPrompts[start] !== prompts[0]) continue;
+    let length = 0, replies = 0;
+    while (start + length < previous.length && length < prompts.length &&
+           previousPrompts[start + length] === prompts[length]) {
+      if (turns[length].reply && previous[start + length].reply === turns[length].reply) replies++;
+      length++;
+    }
+    if (length > matched || (length === matched && replies > exactReplies)) {
+      startOfMatch = start;
+      matched = length;
+      exactReplies = replies;
+    }
+    if (length === prompts.length && replies === length) break;
+  }
+  const identified = turns.map((turn, index) => ({
+    ...turn, id: index < matched ? previous[startOfMatch + index].id :
+      'terminal-' + state.firstRevision + '-' + (++state.turnSeq)
+  }));
+  if (identified.length) state.terminalTurns = identified;
+  return identified;
+}
+
+function terminalTurnPrompt(turn) {
+  return turn.kind + ':' + turn.prompt.normalize('NFC')
+    .replace(/(\p{Script=Han})[ \t]*\r?\n[ \t]*(?=\p{Script=Han})/gu, '$1')
+    .replace(/\s+/g, ' ').trim();
+}
+
 const META_PREFIX = '__WT_META__\t';
 const AGENT_CMD_NAMES = ['agy', 'codex', 'claude', 'opencode', 'hermes', 'kimi', 'gemini', 'aider', 'goose', 'qwen', 'amp', 'droid'];
 const SHELL_CMD_SET = new Set(['fish', 'bash', 'zsh', 'sh', 'dash', 'tcsh', 'csh', 'tmux']);
+
+const RUNTIME_WRAPPER_SET = new Set(['node', 'nodejs', 'bun', 'deno', 'python', 'python3', 'env', 'npx', 'uv', 'uvx', 'tsx']);
+
+function detectAgentFromArgv(argv) {
+  if (!argv || !argv.length) return '';
+  const bin0 = path.basename(String(argv[0] || '')).toLowerCase();
+  const direct = detectActiveAgent(bin0, '');
+  if (direct) return direct;
+  if (!RUNTIME_WRAPPER_SET.has(bin0)) return '';
+  for (let i = 1; i < Math.min(argv.length, 6); i++) {
+    const arg = String(argv[i] || '').trim();
+    if (!arg || arg.startsWith('-')) continue;
+    const base = path.basename(arg).toLowerCase();
+    const matched = detectActiveAgent(base, '');
+    if (matched) return matched;
+    const lowPath = arg.toLowerCase();
+    if (/\/@anthropic-ai\/claude-code(?:\/|$)|\/claude-code(?:\/|$)/.test(lowPath)) return 'claude';
+    if (/\/@openai\/codex(?:\/|$)/.test(lowPath)) return 'codex';
+    if (/\/opencode(?:\/|$)/.test(lowPath)) return 'opencode';
+    if (bin0 !== 'env') break;
+  }
+  return '';
+}
+
+function detectAgentUnderPid(rootPid, maxDepth = 3) {
+  const start = Number(rootPid);
+  if (!Number.isInteger(start) || start <= 1) return '';
+  const seen = new Set([start]);
+  let frontier = [start];
+  for (let depth = 0; depth < maxDepth && frontier.length; depth++) {
+    const next = [];
+    for (const pid of frontier) {
+      let taskDirs;
+      try { taskDirs = fs.readdirSync('/proc/' + pid + '/task'); } catch (e) { continue; }
+      for (const tid of taskDirs) {
+        let raw = '';
+        try { raw = fs.readFileSync('/proc/' + pid + '/task/' + tid + '/children', 'utf8'); } catch (e) { continue; }
+        for (const tok of raw.trim().split(/\s+/)) {
+          const cid = Number(tok);
+          if (!Number.isInteger(cid) || cid <= 1 || seen.has(cid)) continue;
+          seen.add(cid);
+          let comm = '';
+          try { comm = fs.readFileSync('/proc/' + cid + '/comm', 'utf8').trim(); } catch (e) {}
+          const direct = detectActiveAgent(comm, '');
+          if (direct) return direct;
+          let rawCmdline = '';
+          try { rawCmdline = fs.readFileSync('/proc/' + cid + '/cmdline', 'utf8'); } catch (e) {}
+          if (rawCmdline) {
+            const fromArgv = detectAgentFromArgv(rawCmdline.split('\0').filter(Boolean));
+            if (fromArgv) return fromArgv;
+          }
+          next.push(cid);
+        }
+      }
+    }
+    frontier = next;
+  }
+  return '';
+}
 
 function detectActiveAgent(cmd, paneTitle) {
   const rawCmd = String(cmd || '').trim().toLowerCase();
@@ -586,6 +821,51 @@ function detectActiveAgent(cmd, paneTitle) {
   return '';
 }
 
+function normPromptForMerge(text) {
+  return String(text || '').normalize('NFC')
+    .replace(/(\p{Script=Han})[ \t]*\r?\n[ \t]*(?=\p{Script=Han})/gu, '$1')
+    .replace(/\s+/gu, ' ').trim();
+}
+
+function mergeLiveTerminalTail(nativeTurns, parsedTurns, parsed) {
+  if (!Array.isArray(nativeTurns) || !nativeTurns.length) return nativeTurns;
+  if (!Array.isArray(parsedTurns) || !parsedTurns.length || parsed?.menuActive) return nativeTurns;
+  const lastTerm = parsedTurns.at(-1);
+  if (!lastTerm || lastTerm.kind === 'shell') return nativeTurns;
+  const termPrompt = normPromptForMerge(lastTerm.prompt);
+  if (!termPrompt) return nativeTurns;
+  const lastNative = nativeTurns.at(-1);
+  const nativePrompt = normPromptForMerge(lastNative.prompt);
+  if (termPrompt === nativePrompt) {
+    const termReply = String(lastTerm.reply || '').trim();
+    const nativeReply = String(lastNative.reply || '').trim();
+    const liveBetter = (!nativeReply && termReply) ||
+      (parsed?.taskState === 'running' && termReply.length > nativeReply.length + 12);
+    if (!liveBetter) return nativeTurns;
+    return [
+      ...nativeTurns.slice(0, -1),
+      {
+        ...lastNative,
+        reply: lastTerm.reply,
+        replyAnsi: lastTerm.replyAnsi || lastTerm.reply,
+        lineCount: lastTerm.lineCount || (lastTerm.reply ? lastTerm.reply.split('\n').length : 0),
+        stepCount: lastTerm.stepCount || lastNative.stepCount || 0
+      }
+    ];
+  }
+  const recentNativePrompts = new Set(nativeTurns.slice(-5).map(t => normPromptForMerge(t.prompt)));
+  if (recentNativePrompts.has(termPrompt)) return nativeTurns;
+  const liveId = 'live-' + crypto.createHash('sha1').update(termPrompt).digest('hex').slice(0, 10);
+  return [
+    ...nativeTurns,
+    {
+      ...lastTerm,
+      id: liveId,
+      index: (lastNative.index || nativeTurns.length) + 1
+    }
+  ];
+}
+
 function captureSessionHistory(sess, cb) {
   const waiting = captureInFlight.get(sess);
   if (waiting?.length >= 32 || (!waiting && captureInFlight.size >= 6)) {
@@ -599,19 +879,21 @@ function captureSessionHistory(sess, cb) {
     for (const callback of callbacks) callback(err, payload && { ...payload });
   };
   const target = '=wt-' + sess + ':';
+  const revision = nextCaptureRevision();
   execFile(
     '/usr/bin/tmux',
-    ['-L', 'wt', 'display-message', '-t', target, '-p', '__WT_META__\t#{pane_current_command}\t#{pane_title}\t#{pane_current_path}', ';', 'capture-pane', '-t', target, '-e', '-p', '-J', '-S', '-'],
+    ['-L', 'wt', 'display-message', '-t', target, '-p', '__WT_META__\t#{pane_current_command}\t#{pane_title}\t#{pane_current_path}\t#{pane_id}\t#{pane_pid}', ';', 'capture-pane', '-t', target, '-e', '-p', '-J', '-S', '-'],
     { maxBuffer: 8 * 1024 * 1024, timeout: 3000 },
     (err, out) => {
       if (err) {
         const msg = err.message || '';
         const notFound = /can't find|session not found|no server running/i.test(msg);
+        if (notFound) sessionHistoryState.delete(sess);
         return done({ status: notFound ? 404 : 500, error: notFound ? 'session not found' : 'history capture failed' });
       }
       const parseCapture = async () => {
         const raw = out || '';
-        let cmd = '', paneTitle = '', panePath = '', capOut = raw;
+        let cmd = '', paneTitle = '', panePath = '', paneId = '', panePid = '', capOut = raw;
         if (raw.startsWith(META_PREFIX)) {
           const nl = raw.indexOf('\n');
           const metaLine = (nl === -1 ? raw : raw.slice(0, nl)).slice(META_PREFIX.length);
@@ -619,10 +901,12 @@ function captureSessionHistory(sess, cb) {
           cmd = (parts[0] || '').trim();
           paneTitle = (parts[1] || '').trim();
           panePath = (parts[2] || '').trim();
+          paneId = parts[3] || '';
+          panePid = parts[4] || '';
           capOut = nl === -1 ? '' : raw.slice(nl + 1);
         }
         const parsed = parseTerminalHistory(capOut, cmd, { paneTitle, panePath });
-        const runningAgent = detectActiveAgent(cmd, paneTitle);
+        const runningAgent = detectActiveAgent(cmd, paneTitle) || detectAgentUnderPid(panePid);
         const cacheKey = target + ':' + (parsed.agent || cmd);
         if (parsed.bannerCaptured && parsed.banner) {
           if (sessionBannerCache.size >= 64) sessionBannerCache.delete(sessionBannerCache.keys().next().value);
@@ -635,14 +919,54 @@ function captureSessionHistory(sess, cb) {
           parsed.bannerAnsi = cached.bannerAnsi;
           parsed.bannerCaptured = true;
         }
-        const payload = { sess, cmd, runningAgent, ...parsed, historySource: 'terminal' };
-        if (runningAgent === 'codex') {
-          const native = await readCodexHistory(paneTitle, panePath, parsed.turns);
+        const paneIdentity = paneId + ':' + panePid;
+        let state = sessionHistoryState.get(sess);
+        if (state?.paneIdentity !== paneIdentity) state = { paneIdentity, turnSeq: 0, firstRevision: revision };
+        sessionHistoryState.delete(sess);
+        sessionHistoryState.set(sess, state);
+        if (sessionHistoryState.size > 24) sessionHistoryState.delete(sessionHistoryState.keys().next().value);
+        const payload = { sess, cmd, runningAgent, paneIdentity, revision, ...parsed, historySource: 'terminal', sessionUsage: null };
+        const needProcessKey = runningAgent === 'codex' || runningAgent === 'claude' || state.codex?.history;
+        const processKey = needProcessKey ? await foregroundProcessKey(panePid) : '';
+        const sameCodexProcess = processKey && processKey === state.processKey && state.codex?.history;
+        if (runningAgent === 'codex' || sameCodexProcess) {
+          payload.runningAgent = 'codex';
+          if (processKey && state.processKey !== processKey) state.codex = {};
+          if (processKey) state.processKey = processKey;
+          const binding = processKey ? state.codex : null;
+          const native = parsed.menuActive && binding?.history
+            ? binding.history : await readCodexHistory(paneTitle, panePath, parsed.turns, binding);
           if (native) {
-            payload.turns = native.turns;
+            payload.turns = mergeLiveTerminalTail(native.turns, parsed.turns, parsed);
             payload.historySource = 'codex-rollout';
             payload.threadId = native.threadId;
+            if (native.sessionUsage && binding?.usageVerified && !parsed.menuActive &&
+                detectActiveAgent(cmd, '') === 'codex' && await foregroundProcessKey(panePid) === processKey) {
+              payload.sessionUsage = native.sessionUsage;
+            }
             if (!payload.model && native.model) payload.model = [native.model, native.effort].filter(Boolean).join(' ');
+          }
+        } else {
+          if (runningAgent !== 'claude') state.processKey = '';
+          state.codex = null;
+        }
+        if (runningAgent === 'claude') {
+          if (processKey) state.processKey = processKey;
+          const native = processKey ? await readClaudeHistory({ processKey, sess, paneId, panePath }) : null;
+          if (native) {
+            payload.turns = mergeLiveTerminalTail(native.turns, parsed.turns, parsed);
+            payload.historySource = 'claude-jsonl';
+            payload.threadId = native.threadId;
+          }
+        }
+        if (payload.historySource === 'terminal') {
+          payload.turns = reconcileTerminalTurns(state, parsed.turns, parsed.menuActive, runningAgent);
+          if (payload.model) state.lastModel = payload.model;
+          else if (!parsed.turns.length && payload.turns.length && runningAgent && state.lastModel) {
+            payload.model = state.lastModel;
+          }
+          if (runningAgent === 'agy' && !parsed.menuActive) {
+            payload.sessionUsage = await readAgySessionUsage({panePid, panePath, turns: payload.turns});
           }
         }
         return payload;
@@ -654,12 +978,22 @@ function captureSessionHistory(sess, cb) {
 }
 
 let cmdsCache = { ts: 0, data: { cmds: {}, agents: {}, paths: {} } };
+let cmdsWaiters = null;
 function listSessionCommands(cb) {
   const now = Date.now();
   if (now - cmdsCache.ts < 300) return cb(null, cmdsCache.data);
-  execFile('/usr/bin/tmux', ['-L', 'wt', 'list-panes', '-a', '-F', '#{session_name}\t#{pane_current_command}\t#{pane_title}\t#{pane_current_path}'], { timeout: 1500 }, (err, out) => {
-    if (err) return cb(null, { cmds: {}, agents: {}, paths: {} });
+  if (cmdsWaiters) { cmdsWaiters.push(cb); return; }
+  cmdsWaiters = [cb];
+  execFile('/usr/bin/tmux', ['-L', 'wt', 'list-panes', '-a', '-F', '#{session_name}\t#{pane_current_command}\t#{pane_title}\t#{pane_current_path}\t#{pane_pid}\t#{window_active}\t#{pane_active}'], { timeout: 1500 }, (err, out) => {
+    const waiters = cmdsWaiters;
+    cmdsWaiters = null;
+    if (err) {
+      const empty = { cmds: {}, agents: {}, paths: {} };
+      for (const fn of waiters) fn(null, empty);
+      return;
+    }
     const cmds = Object.create(null), agents = Object.create(null), paths = Object.create(null);
+    const activeRank = Object.create(null);
     for (const line of (out || '').split('\n')) {
       const parts = line.split('\t');
       const name = (parts[0] || '').trim();
@@ -669,13 +1003,20 @@ function listSessionCommands(cb) {
       const cmd = (parts[1] || '').trim();
       const title = (parts[2] || '').trim();
       const cwd = (parts[3] || '').trim();
+      const panePid = (parts[4] || '').trim();
+      const isActivePane = parts[5] === '1' && parts[6] === '1';
+      const rank = isActivePane ? 2 : 1;
+      if ((activeRank[sess] || 0) > rank) continue;
+      const detected = detectActiveAgent(cmd, title) || detectAgentUnderPid(panePid);
+      if ((activeRank[sess] || 0) === rank && agents[sess] && !detected) continue;
+      activeRank[sess] = rank;
       cmds[sess] = cmd;
-      agents[sess] = detectActiveAgent(cmd, title);
+      agents[sess] = detected;
       if (cwd) paths[sess] = cwd;
     }
     const data = { cmds, agents, paths };
     cmdsCache = { ts: Date.now(), data };
-    cb(null, data);
+    for (const fn of waiters) fn(null, data);
   });
 }
 
@@ -791,6 +1132,10 @@ function handleComplete(req, res) {
 
 function sendJson(res, status, obj) {
   const raw = Buffer.from(JSON.stringify(obj), 'utf8');
+  if (res._wtHead) {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': String(raw.length) });
+    return res.end();
+  }
   if (res._wtAcceptGzip && raw.length >= 1024) {
     return zlib.gzip(raw, { level: 5 }, (err, gz) => {
       if (res.writableEnded || res.destroyed) return;
@@ -811,11 +1156,31 @@ function sendJson(res, status, obj) {
   res.end(raw);
 }
 
+function acceptsGzip(value) {
+  let wildcard = false;
+  for (const entry of String(value || '').toLowerCase().split(',')) {
+    const [coding, ...params] = entry.trim().split(';');
+    const quality = params.map(param => param.match(/^\s*q\s*=\s*(.*)$/)).find(Boolean);
+    const q = quality ? Number(quality[1]) : 1;
+    const acceptable = q > 0 && q <= 1;
+    if (coding.trim() === 'gzip') return acceptable;
+    if (coding.trim() === '*') wildcard = acceptable;
+  }
+  return wildcard;
+}
+
 function stableHistoryDigest(payload) {
-  const visible = [payload.historySource, payload.threadId, payload.cmd, payload.agent, payload.runningAgent,
-    payload.menuActive, payload.menuCloseKey, payload.slashOutput, payload.slashOutputAnsi, payload.model, payload.cwd, payload.banner, payload.bannerAnsi,
-    payload.bannerCaptured, payload.preamble, payload.preambleAnsi, payload.totalLines, payload.turns];
+  const visible = [payload.paneIdentity, payload.historySource, payload.threadId, payload.cmd, payload.agent, payload.runningAgent,
+    payload.taskState, payload.menuActive, payload.menuCloseKey, payload.slashOutput, payload.slashOutputAnsi, payload.model, payload.cwd, payload.banner, payload.bannerAnsi,
+    payload.bannerCaptured, !payload.turns?.length && payload.preamble, !payload.turns?.length && payload.preambleAnsi,
+    !payload.turns?.length && payload.totalLines, payload.turns];
   return crypto.createHash('sha1').update(JSON.stringify(visible)).digest('hex');
+}
+
+function setHistoryDigests(payload) {
+  payload.contentDigest = stableHistoryDigest(payload);
+  payload.digest = crypto.createHash('sha1')
+    .update(JSON.stringify([payload.contentDigest, payload.sessionUsage ?? null])).digest('hex');
 }
 
 function handleHistory(req, res) {
@@ -830,7 +1195,7 @@ function handleHistory(req, res) {
       }
       return sendJson(res, err.status || 500, { error: err.error, sess });
     }
-    payload.digest = stableHistoryDigest(payload);
+    setHistoryDigests(payload);
     sendJson(res, 200, payload);
   });
 }
@@ -841,7 +1206,7 @@ let historyStreamCount = 0;
 function historyBaseKey(payload) {
   const turns = Array.isArray(payload.turns) ? payload.turns : [];
   return crypto.createHash('sha1').update(JSON.stringify([
-    payload.historySource, payload.threadId, payload.cmd, payload.agent, payload.runningAgent,
+    payload.paneIdentity, payload.historySource, payload.threadId, payload.cmd, payload.agent, payload.runningAgent,
     payload.cwd, payload.banner, payload.bannerAnsi, payload.bannerCaptured,
     payload.preamble, payload.preambleAnsi, turns.length, turns.slice(0, -1)
   ])).digest('hex');
@@ -863,17 +1228,27 @@ function getOrCreateWatcher(sess) {
     lastEventChunk: '',
     pingTimer: setInterval(() => {
       for (const client of w.clients) {
-        if (client.res.writableNeedDrain) continue;
-        try { client.res.write('event: heartbeat\ndata: 1\n\n'); } catch (e) { removeClient(w, client); }
+        if (clientBackedUp(client)) continue;
+        try { client.output.write('event: heartbeat\ndata: 1\n\n'); } catch (e) { client.res.destroy(); }
       }
     }, 5000)
   };
   if (w.pingTimer.unref) w.pingTimer.unref();
 
+  function clientBackedUp(client) {
+    return client.res.writableNeedDrain || client.gz?.writableNeedDrain;
+  }
+
   function removeClient(watcher, client) {
     if (!watcher.clients.delete(client)) return;
     historyStreamCount--;
     if (client.flushTimer) { clearTimeout(client.flushTimer); client.flushTimer = null; }
+    client.res.off('drain', client.onDrain);
+    if (client.gz) {
+      client.gz.off('drain', client.onDrain);
+      client.gz.unpipe(client.res);
+      client.gz.destroy();
+    }
     if (watcher.clients.size === 0) {
       clearTimeout(watcher.timer);
       clearInterval(watcher.pingTimer);
@@ -882,7 +1257,7 @@ function getOrCreateWatcher(sess) {
   }
 
   function writeLatestToClient(client) {
-    if (!w.clients.has(client) || client.res.writableNeedDrain || !w.lastPayload || !w.lastDigest) return;
+    if (!w.clients.has(client) || client.awaitingCapture || clientBackedUp(client) || !w.lastPayload || !w.lastDigest) return;
     if (client.lastSentDigest === w.lastDigest) return;
     const p = w.lastPayload;
     const turns = Array.isArray(p.turns) ? p.turns : [];
@@ -892,27 +1267,41 @@ function getOrCreateWatcher(sess) {
       client.lastSentBaseKey === w.lastBaseKey &&
       turns.length > 0
     );
-    const chunk = canDelta
-      ? ('event: hist-tail\ndata: ' + JSON.stringify({
-          baseDigest: client.lastSentDigest,
-          digest: w.lastDigest,
-          totalLines: p.totalLines,
-          model: p.model,
-          menuActive: p.menuActive,
-          menuCloseKey: p.menuCloseKey,
-          slashOutput: p.slashOutput,
-          slashOutputAnsi: p.slashOutputAnsi,
-          turnCount: turns.length,
-          turn: turns[turns.length - 1]
-        }) + '\n\n')
-      : w.lastEventChunk;
+    const metadata = {
+      baseDigest: client.lastSentDigest,
+      digest: w.lastDigest,
+      contentDigest: p.contentDigest,
+      revision: p.revision,
+      sessionUsage: p.sessionUsage ?? null
+    };
+    let chunk = '';
+    if (client.allowDelta && client.lastSentContentDigest === p.contentDigest) {
+      chunk = 'event: hist-meta\ndata: ' + JSON.stringify(metadata) + '\n\n';
+    } else if (canDelta) {
+      chunk = 'event: hist-tail\ndata: ' + JSON.stringify({
+        ...metadata,
+        totalLines: p.totalLines,
+        model: p.model,
+        taskState: p.taskState,
+        menuActive: p.menuActive,
+        menuCloseKey: p.menuCloseKey,
+        slashOutput: p.slashOutput,
+        slashOutputAnsi: p.slashOutputAnsi,
+        turnCount: turns.length,
+        turn: turns.at(-1)
+      }) + '\n\n';
+    } else {
+      if (!w.lastEventChunk) w.lastEventChunk = 'event: hist\ndata: ' + JSON.stringify(p) + '\n\n';
+      chunk = w.lastEventChunk;
+    }
     try {
-      client.res.write(chunk);
+      client.output.write(chunk);
       client.lastSentDigest = w.lastDigest;
+      client.lastSentContentDigest = p.contentDigest;
       client.lastSentBaseKey = w.lastBaseKey;
       client.lastSentAt = Date.now();
     } catch (e) {
-      removeClient(w, client);
+      client.res.destroy();
     }
   }
 
@@ -957,22 +1346,27 @@ function getOrCreateWatcher(sess) {
       if (err) {
         const chunk = 'event: err\ndata: ' + JSON.stringify({ error: err.error, status: err.status }) + '\n\n';
         for (const client of [...w.clients]) {
-          if (client.res.writableNeedDrain) continue;
-          try { client.res.write(chunk); } catch (e) { removeClient(w, client); }
+          if (clientBackedUp(client)) continue;
+          try { client.output.write(chunk); } catch (e) { client.res.destroy(); }
         }
-        return schedule(w.rerunSoon ? 60 : 600);
+        return schedule(w.rerunSoon ? 120 : (err.status === 404 ? 2200 : 800));
       }
-      const digest = stableHistoryDigest(payload);
-      if (digest !== w.lastDigest) {
-        payload.digest = digest;
+      setHistoryDigests(payload);
+      const digest = payload.digest;
+      const changed = digest !== w.lastDigest;
+      const awaitingFull = [...w.clients].some(client => client.awaitingCapture);
+      if (changed || awaitingFull) {
         w.lastDigest = digest;
         w.lastBaseKey = historyBaseKey(payload);
         w.lastPayload = payload;
-        w.idleCount = 0;
-        w.lastEventChunk = 'event: hist\ndata: ' + JSON.stringify(payload) + '\n\n';
+        w.lastEventChunk = '';
         for (const client of [...w.clients]) {
+          client.awaitingCapture = false;
           deliverToClient(client);
         }
+      }
+      if (changed) {
+        w.idleCount = 0;
         const activeCadence = minClientInterval();
         return schedule(w.rerunSoon ? 35 : activeCadence);
       }
@@ -980,10 +1374,12 @@ function getOrCreateWatcher(sess) {
         w.idleCount = 0;
         return schedule(40);
       }
-      w.idleCount = Math.min(w.idleCount + 1, 6);
-      // Adaptive cadence: LAN 50->220ms; WAN-only watchers relax to 180->460ms at idle.
+      w.idleCount = Math.min(w.idleCount + 1, 10);
+      // Adaptive cadence: relax gently at idle to save CPU; poke() restores immediate speed.
       const base = minClientInterval();
-      schedule(Math.min(base > 100 ? 460 : 220, base + w.idleCount * 45));
+      const maxIdle = base > 100 ? 1500 : 900;
+      const step = base > 100 ? 140 : 90;
+      schedule(Math.min(maxIdle, base + w.idleCount * step));
     });
   }
 
@@ -996,7 +1392,6 @@ function getOrCreateWatcher(sess) {
     tick();
   };
   sessionWatchers.set(sess, w);
-  tick();
   return w;
 }
 
@@ -1015,35 +1410,49 @@ function handleHistoryStream(req, res) {
   const minPushMs = netMode === 'slow' ? 450 : (netMode === 'wan' ? 220 : 50);
   const allowDelta = url.searchParams.get('delta') === '1';
 
-  res.writeHead(200, {
+  const useGzip = res._wtAcceptGzip;
+  const sseHeaders = {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-store',
+    'Vary': 'Accept-Encoding',
     'Connection': 'keep-alive',
     'X-Accel-Buffering': 'no'
-  });
-  res.write('retry: ' + (netMode === 'lan' ? '500' : '1500') + '\n\n');
+  };
+  if (useGzip) sseHeaders['Content-Encoding'] = 'gzip';
+  res.writeHead(200, sseHeaders);
+  // Flush each write so an idle SSE connection can deliver short frames immediately.
+  const gz = useGzip ? zlib.createGzip({ level: 5, flush: zlib.constants.Z_SYNC_FLUSH }) : null;
   const w = getOrCreateWatcher(sess);
   const client = {
     res,
+    gz,
+    output: gz || res,
     minPushMs,
     allowDelta,
+    awaitingCapture: true,
     lastSentDigest: '',
+    lastSentContentDigest: '',
     lastSentBaseKey: '',
     lastSentAt: 0,
-    flushTimer: null
+    flushTimer: null,
+    onDrain: () => w.deliverToClient(client)
   };
   w.clients.add(client);
   historyStreamCount++;
-  if (w.lastEventChunk && w.lastDigest) {
-    w.deliverToClient(client);
+  res.on('drain', client.onDrain);
+  res.once('close', () => w.removeClient(client));
+  if (gz) {
+    gz.on('drain', client.onDrain);
+    gz.once('error', () => res.destroy());
+    gz.pipe(res);
   }
-  const onDrain = () => w.deliverToClient(client);
-  const onClose = () => {
-    res.off('drain', onDrain);
-    w.removeClient(client);
-  };
-  res.on('drain', onDrain);
-  res.once('close', onClose);
+  try {
+    client.output.write('retry: ' + (netMode === 'lan' ? '500' : '1500') + '\n\n');
+  } catch (e) {
+    res.destroy();
+    return;
+  }
+  w.poke();
 }
 
 function readStr(p, def = '') {
@@ -1051,6 +1460,9 @@ function readStr(p, def = '') {
 }
 
 let prevCpu = null;
+let lastCpuPct = 0;
+let sysCache = { ts: 0, data: null };
+let sysInFlight = null;
 function sampleCpuRaw() {
   const line = readStr('/proc/stat', '').split('\n')[0];
   if (!line) return null;
@@ -1061,18 +1473,29 @@ function sampleCpuRaw() {
 }
 
 async function getSysStatus() {
+  const now = Date.now();
+  if (sysCache.data && now - sysCache.ts < 500) return sysCache.data;
+  if (sysInFlight) return sysInFlight;
+  sysInFlight = collectSysStatus().finally(() => { sysInFlight = null; });
+  return sysInFlight;
+}
+
+async function collectSysStatus() {
   let cur = sampleCpuRaw();
   if (!prevCpu && cur) {
     prevCpu = cur;
     await new Promise(r => setTimeout(r, 120));
     cur = sampleCpuRaw();
   }
-  let cpuPct = 0;
+  let cpuPct = lastCpuPct;
   if (prevCpu && cur) {
     const dt = cur.total - prevCpu.total;
     const di = cur.idle - prevCpu.idle;
-    if (dt > 0) cpuPct = Math.max(0, Math.min(100, Math.round(1000 * (1 - di / dt)) / 10));
-    prevCpu = cur;
+    if (dt > 0) {
+      cpuPct = Math.max(0, Math.min(100, Math.round(1000 * (1 - di / dt)) / 10));
+      lastCpuPct = cpuPct;
+      prevCpu = cur;
+    }
   }
 
   const memMap = {};
@@ -1131,7 +1554,7 @@ async function getSysStatus() {
   const uptimeSec = Math.floor(parseFloat(readStr('/proc/uptime', '0').split(/\s+/)[0]) || 0);
   const pkg = temps.find(t => t.name === 'x86_pkg_temp') || temps[0] || null;
 
-  return {
+  const data = {
     updatedAt: new Date().toISOString(),
     host: readStr('/proc/sys/kernel/hostname', 'x230'),
     uptimeSec,
@@ -1153,6 +1576,8 @@ async function getSysStatus() {
     },
     disk
   };
+  sysCache = { ts: Date.now(), data };
+  return data;
 }
 
 function listWallpapers() {
@@ -1176,7 +1601,7 @@ function listWallpapers() {
 
 const writeRoutes = new Set(['/send', '/close', '/paste', '/upload', '/history-poke']);
 let activeRequests = 0;
-const server = http.createServer({ requestTimeout: 300000, headersTimeout: 15000 }, (req, res) => {
+const server = http.createServer({ requestTimeout: 300000, headersTimeout: 70000 }, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
@@ -1194,30 +1619,43 @@ const server = http.createServer({ requestTimeout: 300000, headersTimeout: 15000
   }
 
   const route = url.pathname;
-  const method = writeRoutes.has(route) ? 'POST' : 'GET';
-  if (req.method !== method) {
-    res.setHeader('Allow', method);
+  const isWriteRoute = writeRoutes.has(route);
+  const isHead = !isWriteRoute && req.method === 'HEAD';
+  res._wtHead = isHead;
+  if (isWriteRoute ? req.method !== 'POST' : (req.method !== 'GET' && req.method !== 'HEAD')) {
+    res.setHeader('Allow', isWriteRoute ? 'POST' : 'GET, HEAD');
     return sendJson(res, 405, { error: 'method not allowed' });
   }
-  if (method === 'POST' && !allowsSource(req, origin, auth.basic)) {
+  if (isWriteRoute && !allowsSource(req, origin, auth.basic)) {
     return sendJson(res, 403, { error: 'untrusted request origin' });
   }
-  if (method === 'GET' && (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0)) {
+  if (!isWriteRoute && (req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0)) {
     res.setHeader('Connection', 'close');
     return sendJson(res, 400, { error: 'unexpected request body' });
   }
   if (activeRequests >= 96) return sendJson(res, 503, { error: 'too many requests' });
   activeRequests++;
   res.once('close', () => { activeRequests--; });
-  if (auth.basic && !auth.cookie && (method === 'GET' || allowsSource(req, origin, true))) {
+  if (auth.basic && !auth.cookie && (!isWriteRoute || allowsSource(req, origin, true))) {
     res.setHeader('Set-Cookie', makeAuthCookie(origin));
   }
-  res._wtAcceptGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+  res._wtAcceptGzip = acceptsGzip(req.headers['accept-encoding']);
+  if (req.url.split('?')[0] === '/inline-predict.js' && (req.method === 'GET' || isHead)) {
+    return fs.readFile(path.join(ROOT, 'inline-predict.js'), (err, data) => {
+      if (err) { res.writeHead(404); return res.end(isHead ? undefined : 'not found'); }
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': String(data.length) });
+      res.end(isHead ? undefined : data);
+    });
+  }
   if (req.url === '/' || req.url.startsWith('/?')) return serveIndex(req, res);
-  if (req.url === '/events' || req.url.startsWith('/events?')) return handleEvents(req, res);
+  if (req.url === '/events' || req.url.startsWith('/events?')) {
+    if (isHead) { res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-store' }); return res.end(); }
+    return handleEvents(req, res);
+  }
   if (req.url === '/wallpapers' || req.url.startsWith('/wallpapers?')) {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    return res.end(JSON.stringify(listWallpapers()));
+    const body = Buffer.from(JSON.stringify(listWallpapers()), 'utf8');
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': String(body.length) });
+    return res.end(isHead ? undefined : body);
   }
   if (req.url.startsWith('/wallpaper/')) {
     const name = decodeURIComponent(route.slice('/wallpaper/'.length));
@@ -1243,8 +1681,8 @@ const server = http.createServer({ requestTimeout: 300000, headersTimeout: 15000
         entry = { etag, buf: buf.subarray(0, bytes) };
         wallMemCache.set(fp, entry);
       }
-      res.writeHead(200, { ...headers, 'Content-Type': mime });
-      return res.end(entry.buf);
+      res.writeHead(200, { ...headers, 'Content-Type': mime, 'Content-Length': String(entry.buf.length) });
+      return res.end(isHead ? undefined : entry.buf);
     } catch {
       return sendJson(res, 404, { error: 'not found' });
     } finally {
@@ -1253,14 +1691,16 @@ const server = http.createServer({ requestTimeout: 300000, headersTimeout: 15000
   }
   if (req.url === '/sys' || req.url.startsWith('/sys?')) {
     return getSysStatus().then(s => {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify(s));
+      const body = Buffer.from(JSON.stringify(s), 'utf8');
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': String(body.length) });
+      res.end(isHead ? undefined : body);
     }).catch(() => sendJson(res, 500, { error: 'system status unavailable' }));
   }
   if (req.url === '/session-cmds' || req.url.startsWith('/session-cmds?')) {
     return listSessionCommands((_err, data) => {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify(data));
+      const body = Buffer.from(JSON.stringify(data), 'utf8');
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': String(body.length) });
+      res.end(isHead ? undefined : body);
     });
   }
   if (req.url === '/complete' || req.url.startsWith('/complete?')) return handleComplete(req, res);
@@ -1279,17 +1719,31 @@ const server = http.createServer({ requestTimeout: 300000, headersTimeout: 15000
   if (req.url === '/send' || req.url.startsWith('/send?')) return handleSend(req, res);
   if (route === '/close') return handleClose(req, res);
   if (req.url === '/history' || req.url.startsWith('/history?')) return handleHistory(req, res);
-  if (req.url === '/history-stream' || req.url.startsWith('/history-stream?')) return handleHistoryStream(req, res);
+  if (req.url === '/history-stream' || req.url.startsWith('/history-stream?') || req.url === '/history/stream' || req.url.startsWith('/history/stream?')) {
+    if (isHead) { res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-store' }); return res.end(); }
+    return handleHistoryStream(req, res);
+  }
+  if (route === TTY_FONT_URL) {
+    return fs.readFile(path.join(ROOT, 'fonts', TTY_FONT_FILE), (err, font) => {
+      if (err) return sendJson(res, 404, { error: 'font not found' });
+      res.writeHead(200, {
+        'Content-Type': 'font/woff2',
+        'Content-Length': font.length,
+        'Cache-Control': 'private, max-age=2592000, immutable'
+      });
+      res.end(isHead ? undefined : font);
+    });
+  }
   if (req.url === '/icon-32.png' || req.url === '/icon-180.png') {
     const f = path.join(ROOT, path.basename(req.url));
     return fs.readFile(f, (e, buf) => {
-      if (e) { res.writeHead(404); return res.end('no icon'); }
-      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'private, max-age=86400' });
-      res.end(buf);
+      if (e) { res.writeHead(404); return res.end(isHead ? undefined : 'no icon'); }
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'private, max-age=86400', 'Content-Length': String(buf.length) });
+      res.end(isHead ? undefined : buf);
     });
   }
   if (validTtyTarget(url, false)) return proxyHttp(req, res);
-  res.writeHead(404); res.end('not found');
+  res.writeHead(404); res.end(isHead ? undefined : 'not found');
 });
 
 server.on('connection', sock => {
@@ -1313,11 +1767,11 @@ server.on('upgrade', (req, socket, head) => {
   if (activeUpgrades >= 64) return reject('503 Service Unavailable');
   activeUpgrades++;
   socket.once('close', () => { activeUpgrades--; });
-  try { socket.setNoDelay(true); } catch (e) {}
+  try { socket.setNoDelay(true); socket.setKeepAlive(true, 15000); } catch (e) {}
   const connectTimer = setTimeout(() => up.destroy(), 5000);
   const up = net.connect(TTY_PORT, TTY_HOST, () => {
     clearTimeout(connectTimer);
-    try { up.setNoDelay(true); } catch (e) {}
+    try { up.setNoDelay(true); up.setKeepAlive(true, 15000); } catch (e) {}
     const lines = ['GET ' + req.url + ' HTTP/1.1', 'Host: ' + TTY_HOST + ':' + TTY_PORT];
     for (const key of ttyHeaders) {
       if (req.headers[key]) lines.push(key + ': ' + req.headers[key]);
@@ -1335,4 +1789,5 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 server.maxConnections = 256;
+server.keepAliveTimeout = 65000;
 server.listen(PORT, host, () => console.log('webterm listening on ' + server.address().port));

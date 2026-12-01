@@ -130,13 +130,33 @@
     });
   }
 
+  function tokenUsage(raw) {
+    if (!raw) return null;
+    const {input_tokens: inputTokens, cached_input_tokens: cachedInputTokens,
+      output_tokens: outputTokens, total_tokens: totalTokens, reasoning_output_tokens: reasoning} = raw;
+    if (![inputTokens, cachedInputTokens, outputTokens, totalTokens].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        totalTokens !== inputTokens + outputTokens || cachedInputTokens > inputTokens ||
+        (reasoning != null && (!Number.isSafeInteger(reasoning) || reasoning < 0 || reasoning > outputTokens))) return null;
+    return {
+      totalTokens, inputTokens, cachedInputTokens, uncachedInputTokens: inputTokens - cachedInputTokens, outputTokens,
+      cacheHitRate: inputTokens ? (cachedInputTokens / inputTokens) * 100 : null
+    };
+  }
+
+  function extractCodexSessionUsage(info) {
+    const total = tokenUsage(info?.total_token_usage);
+    if (!total?.totalTokens) return undefined;
+    const last = tokenUsage(info.last_token_usage);
+    if (last?.inputTokens) Object.assign(total, {lastInputTokens: last.inputTokens, lastCacheHitRate: last.cacheHitRate});
+    return total;
+  }
+
   function parseCodexRollout(text) {
     const result = { threadId: '', cwd: '', model: '', effort: '', turns: [] };
     if (typeof text !== 'string' || !text.trim()) return result;
 
-    const modernTurns = [];
-    const legacyTurns = [];
-    let sawModernResponseItem = false;
+    const turns = [];
+    let sawModernUser = false;
 
     const lines = text.split(/\r?\n/);
     for (const line of lines) {
@@ -175,22 +195,33 @@
 
       if (record.type === 'response_item' && payload && payload.type === 'message') {
         if (payload.role === 'user') {
-          sawModernResponseItem = true;
           const prompt = extractUserPrompt(payload, record);
-          if (prompt) {
-            modernTurns.push({ preferredId: payload.id, prompt, replyParts: [] });
+          if (!prompt) continue;
+          // An upgrade can introduce response_item after older event_msg turns.
+          // At the boundary the same prompt can appear in both formats.
+          const previous = turns.at(-1);
+          const mirrorsLegacy = !sawModernUser && previous?.prompt === prompt &&
+            (!previous.replyParts.length || (payload.id && previous.preferredId === payload.id));
+          if (!mirrorsLegacy) {
+            turns.push({ preferredId: payload.id, prompt, replyParts: [] });
           }
+          sawModernUser = true;
         } else if (payload.role === 'assistant') {
-          sawModernResponseItem = true;
           const reply = extractAssistantReply(payload);
-          if (reply && modernTurns.length > 0) {
-            modernTurns[modernTurns.length - 1].replyParts.push(reply);
+          const turn = turns.at(-1);
+          if (reply && turn && turn.replyParts.at(-1) !== reply) {
+            turn.replyParts.push(reply);
           }
         }
         continue;
       }
 
-      if (record.type === 'event_msg' && payload) {
+      if (record.type === 'event_msg' && payload?.type === 'token_count') {
+        if (payload.info?.total_token_usage) result.sessionUsage = extractCodexSessionUsage(payload.info);
+        continue;
+      }
+
+      if (record.type === 'event_msg' && payload && !sawModernUser) {
         if (payload.type === 'user_message') {
           const msg = typeof payload.message === 'string'
             ? payload.message
@@ -200,24 +231,24 @@
             prompt = '[图片]';
           }
           if (prompt && !isFallbackContextText(prompt)) {
-            legacyTurns.push({ preferredId: payload.id, prompt, replyParts: [] });
+            turns.push({ preferredId: payload.id, prompt, replyParts: [] });
           }
         } else if (payload.type === 'agent_message' && isVisibleAssistantPhase(payload.phase)) {
           const msg = typeof payload.message === 'string'
             ? payload.message
             : (typeof payload.text === 'string' ? payload.text : '');
           const reply = msg.trim();
-          if (reply && legacyTurns.length > 0) {
-            legacyTurns[legacyTurns.length - 1].replyParts.push(reply);
+          if (reply && turns.length > 0) {
+            const parts = turns.at(-1).replyParts;
+            if (parts.at(-1) !== reply) parts.push(reply);
           }
         }
       }
     }
 
-    const chosen = (sawModernResponseItem || modernTurns.length > 0) ? modernTurns : legacyTurns;
-    result.turns = finalizeTurns(chosen);
+    result.turns = finalizeTurns(turns);
     return result;
   }
 
-  return { parseCodexRollout, isVisibleAssistantPhase };
+  return { parseCodexRollout, isVisibleAssistantPhase, extractCodexSessionUsage };
 }));

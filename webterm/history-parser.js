@@ -14,13 +14,15 @@
   const CODEX_EMPTY_RE = /^›\s*$/;
   const CLAUDE_PROMPT_RE = /^❯\s+(\S.*)$/;
   const CLAUDE_EMPTY_RE = /^❯\s*$/;
+  const CLAUDE_STATUS_RE = /^\s*(?:(?:Claude\s+)?(?:Opus|Sonnet|Haiku)\b[^|\n]*\|\s*ctx\b.*|(?:[⏵▸►]+\s*)?(?:bypass permissions on|accept edits on|plan mode on|dontAsk|auto mode)(?:\s*·\s*.*)?)\s*$/i;
+  const CLAUDE_SPINNER_RE = /^\s*[*✳✶✻✽✢·•●\u2800-\u28ff]\s+\S[^\n]*?(?:…|\.\.\.)(?:\s*\([^)]*\))?\s*$/;
   const FISH_PROMPT_RE = /^╰─\S*\s+(\S.*)$/;
   const PLACEHOLDER_RE = /^(?:Ask Codex to do anything|Ask anything|Type a message|Send a message|Message\b.*)\s*$/i;
-  const CODEX_STATUS_RE = /^\s*GPT-[0-9A-Za-z._-]+\s+.*·\s*\/.*$/i;
+  const CODEX_STATUS_RE = /^\s*GPT-[0-9A-Za-z._-]+\s+.*·\s*(?:~|\/).*$/i;
   const FOOTER_RE = /^\s*(?:esc to cancel.*|Press up to edit.*|\?\s*for shortcuts.*|←\s*for agents.*|shift\+tab.*|(?:auto|plan|accept-edits)\s*·\s*.*)\s*$/i;
   const CODEX_QUEUE_HINT_RE = /^tab to queue message$/i;
   const RESPONSE_START_RE = /^(?:[○●▸•◆└├│┌╰╭⎿]\s|Worked for\s+\d)/;
-  const STEP_LINE_RE = /^\s*(?:[○●▸•]\s+(?:Thought|Ran|Explored|Searched|Read|Edited|Wrote|Updated|Created|Deleted|Checked|Called)|Worked for\s+\d)/;
+  const STEP_LINE_RE = /^\s*(?:[○●▸•]\s+(?:Thought|Thinking|Ran|Running|Explored|Exploring|Searched|Searching|Read|Reading|Edited|Editing|Wrote|Writing|Updated|Created|Deleted|Checked|Checking|Called|Calling)|Worked for\s+\d)/;
 
   function stripAnsi(s) {
     return String(s || '').replace(ANSI_RE, '');
@@ -83,7 +85,62 @@
     return items.slice(start, end);
   }
 
-  function stripBottomChrome(rawLines, plainLines, agent) {
+  function stripClaudeBottomChrome(rawLines, plainLines, fenced) {
+    let end = plainLines.length;
+    while (end > 0 && !fenced[end - 1]) {
+      const s = plainLines[end - 1].trim();
+      if (!s || CLAUDE_STATUS_RE.test(s) || FOOTER_RE.test(s) || CLAUDE_EMPTY_RE.test(s)) end--;
+      else break;
+    }
+    let hasComposer = false;
+    if (end >= 3 && !fenced[end - 1] && RULE_RE.test(plainLines[end - 1].trim())) {
+      let i = end - 2;
+      while (i > 0 && !fenced[i] && !RULE_RE.test(plainLines[i].trim()) && end - 1 - i <= 24) i--;
+      if (i >= 0 && !fenced[i] && RULE_RE.test(plainLines[i].trim()) &&
+          i + 1 < end - 1 && /^\s*❯(?:\s|$)/.test(plainLines[i + 1])) {
+        hasComposer = true;
+        end = i;
+      }
+    } else if (plainLines.slice(Math.max(0, plainLines.length - 6)).some((line, idx, arr) => {
+      const realIdx = Math.max(0, plainLines.length - 6) + idx;
+      return !fenced[realIdx] && /^\s*❯(?:\s|$)/.test(line);
+    })) {
+      hasComposer = true;
+    }
+    while (end > 0 && !fenced[end - 1] && !plainLines[end - 1].trim()) end--;
+    let spinnerActive = false;
+    // Strip trailing `⎿ Tip:` block and active spinner (`* Gusting…`) above the composer.
+    if (end > 0 && !fenced[end - 1]) {
+      let tipStart = end - 1;
+      while (tipStart > 0 && !fenced[tipStart] && /^\s{2,}\S/.test(plainLines[tipStart]) &&
+             !/^\s*⎿\s+Tip:/i.test(plainLines[tipStart]) && end - tipStart <= 6) {
+        tipStart--;
+      }
+      if (!fenced[tipStart] && /^\s*(?:⎿\s+)?Tip:\s+/i.test(plainLines[tipStart])) {
+        end = tipStart;
+        while (end > 0 && !fenced[end - 1] && !plainLines[end - 1].trim()) end--;
+      }
+    }
+    if (end > 0 && !fenced[end - 1] && (CLAUDE_SPINNER_RE.test(plainLines[end - 1]) || /\besc to interrupt\b/i.test(plainLines[end - 1]))) {
+      spinnerActive = true;
+      end--;
+    }
+    const tailEnd = Math.min(plainLines.length, end + 12);
+    if (!spinnerActive) {
+      for (let i = Math.max(0, end - 4); i < tailEnd; i++) {
+        if (!fenced[i] && /\besc to interrupt\b/i.test(plainLines[i])) { spinnerActive = true; break; }
+      }
+    }
+    const taskState = spinnerActive ? 'running' : (hasComposer ? 'input' : '');
+    return {
+      rawLines: rawLines.slice(0, end),
+      plainLines: plainLines.slice(0, end),
+      taskState
+    };
+  }
+
+  function stripBottomChrome(rawLines, plainLines, agent, fenced = fencedLines(plainLines)) {
+    if (agent === 'claude') return stripClaudeBottomChrome(rawLines, plainLines, fenced);
     let end = plainLines.length;
     while (end > 0) {
       const s = plainLines[end - 1].trim();
@@ -102,7 +159,8 @@
     }
     return {
       rawLines: rawLines.slice(0, end),
-      plainLines: plainLines.slice(0, end)
+      plainLines: plainLines.slice(0, end),
+      taskState: ''
     };
   }
 
@@ -116,10 +174,11 @@
       if (rawCmd.startsWith(name + '-') || rawCmd.startsWith(name + '.')) return name;
     }
     const title = String((meta && meta.paneTitle) || '');
+    if (/^\d+\.\d+\.\d+$/.test(rawCmd) && /^[✳✶✻✽✢⠂⠄⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+/.test(title.trim())) return 'claude';
     const sample = title + '\n' + splitPlain.slice(0, 35).join('\n') + '\n' + splitPlain.slice(-15).join('\n');
     if (/Antigravity CLI|Gemini\s+\d+\s+Hydrogen/i.test(sample)) return 'agy';
     if (/OpenAI Codex|Ask Codex to do anything|\bGPT-[0-9A-Za-z._-]+/i.test(sample)) return 'codex';
-    if (/Claude Code|Bypass Permissions|accept edits on/i.test(sample)) return 'claude';
+    if (/Claude Code|Bypass Permissions|accept edits on|(?:Opus|Sonnet|Haiku)\s*[0-9.]*\s*\|\s*ctx\b/i.test(sample)) return 'claude';
     if (/\bopencode\b/i.test(sample)) return 'opencode';
     if (/Hermes Agent|☤/.test(sample)) return 'hermes';
     if (/\bKimi\b/i.test(sample)) return 'kimi';
@@ -161,7 +220,7 @@
     let m = (!agent || agent === 'codex') ? trimmed.match(CODEX_PROMPT_RE) : null;
     if (m && !PLACEHOLDER_RE.test(m[1])) return { kind: agent || 'codex', marker: '›', text: m[1] };
 
-    m = (!agent || agent === 'claude') ? trimmed.match(CLAUDE_PROMPT_RE) : null;
+    m = (!agent || agent === 'claude') ? trimmed.match(agent === 'claude' ? /^\s{0,4}❯\s+(\S.*)$/ : CLAUDE_PROMPT_RE) : null;
     if (m && !PLACEHOLDER_RE.test(m[1])) return { kind: agent || 'claude', marker: '❯', text: m[1] };
 
     m = (!agent || agent === 'agy') ? trimmed.match(AGY_PROMPT_RE) : null;
@@ -302,10 +361,13 @@
     return lines.slice(footerIndex + 1).some(line => /^\s*[›❯>](?:\s|$)/.test(line));
   }
 
-  const NATIVE_MENU_HEADING_RE = /^(?:Switch Model|Set Effort|Select Model(?: and Effort)?|Select Reasoning Effort|Select Reasoning Level for(?: .*)?|Update Model Permissions|Permission Config Editor|Resume Session|Select Session|Switch Session|Select Conversation|Choose Session|Select Theme|Manage MCP Servers|MCP Servers|Select Agent|Create New Agents|Available Agents|Skills|Configuration|Settings|Tasks|Compact Conversation|Update available(?:\s*·.*)?|Antigravity CLI\s+(?:general\s+commands\s+shortcuts.*|credits.*))$/i;
-  const NATIVE_MENU_FOOTER_RE = /(?:enter\s+(?:to\s+)?(?:select|default|confirm|resume|continue|open).*esc\s*(?:to\s*)?(?:back|close|cancel|skip|exit|clear)|enter\s+resume\s+.*esc\s+exit|Keyboard:.*(?:Navigate|Effort|Select|Switch View|Save|Actions|View|Change|Page|Close|Go Back|Exit|Cancel)|(?:↑\/↓|up\/down)\s+(?:Navigate|Scroll).*?(?:enter|esc\s+Close)|\?\s*help\s+esc\s+back\s+↑\/↓\s+move\s+enter\s+open)/i;
+  const NATIVE_MENU_HEADING_RE = /^(?:Switch Model|Set Effort|Select Model(?: and Effort)?|Select Reasoning Effort|Select Reasoning Level for(?: .*)?|Update Model Permissions|Permission Config Editor|Resume Session|Select Session|Switch Session|Select Conversation|Conversations|Choose Session|Select Theme|Manage MCP Servers|MCP Servers|Select Agent|Create New Agents|Available Agents|Skills|Configuration|Settings|Tasks|Compact Conversation|Update available(?:\s*·.*)?|Question\s+\d+\/\d+:.*|Antigravity CLI\s+(?:general\s+commands\s+shortcuts.*|credits.*))$/i;
+  const NATIVE_MENU_FOOTER_RE = /(?:enter\s+(?:to\s+)?(?:select|default|confirm|submit|next|finish|resume|continue|open).*esc\s*(?:to\s*)?(?:back|close|cancel|skip|dismiss|exit|clear)|y\/enter\s+confirm.*n\/esc\s+cancel|enter\s+resume\s+.*esc\s+exit|Keyboard:.*(?:Navigate|Effort|Select|Switch View|Save|Actions|View|Change|Page|Close|Go Back|Exit|Cancel)|(?:↑\/↓|up\/down)\s+(?:Navigate|Scroll).*?(?:enter|space|esc\s+(?:Close|Cancel|Dismiss))|(?:space|␣)\s+(?:to\s+)?toggle.*(?:enter|esc)|\?\s*help\s+esc\s+back\s+↑\/↓\s+move\s+enter\s+open)/i;
+  const NATIVE_MENU_FOOTER_CONTINUATION_RE = /^(?:tab\s+Switch\s+Tab|(?:\^[a-z]|↑\/↓)\s+\S)/i;
   const PAGER_CLOSE_FOOTER_RE = /^\s*q\s+close\s*$/i;
   const PAGER_SCROLL_HINT_RE = /(?:↑\/↓\s+to\s+scroll|pgup\/pgdn\s+to\s+page|─{10,}\s+\d+%)/i;
+  const WRITE_IN_LABEL_RE = /^(?:Write-in(?:\.{3}|…)?|Other(?:\s*\([^)]*\))?)(?:\s*[:：]\s*(.*))?$/i;
+  const QUESTION_OPTION_RE = /^\s*([>›▸●]?)\s*(?:(\[[ xX✓✔]\]|[☐☑])\s*)?(?:(\d+)\.\s+)?(\S.*)$/;
 
   function fencedLines(lines) {
     let inFence = '';
@@ -319,11 +381,189 @@
     });
   }
 
-  function detectActiveOverlay(splitPlain) {
+  function findAgyConversations(lines, fenced = fencedLines(lines)) {
+    const tabsPattern = /^\s*CLI\s+Other\s+\(tab to cycle\)\s*$/i;
+    let start = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (!fenced[i] && tabsPattern.test(lines[i])) start = i;
+    }
+    if (start < 0) return null;
+    let cursor = start + 1;
+    while (cursor < lines.length && !lines[cursor].trim()) cursor++;
+    if (lines[cursor]?.trim() !== 'Conversations') return null;
+    const search = lines[++cursor]?.trim() || '';
+    if (!search || fenced[cursor]) return null;
+    const query = /^Type to search conversations\b/i.test(search) ? '' : search.replace(/^Search:\s*/i, '');
+    const options = [];
+    let selected = -1;
+    let repeatedSelection = false;
+    let end = cursor;
+    const rowPattern = /^\s*(>\s+)?(\S.*?)\s{2,}(\d+)\s+steps?\s*$/i;
+    for (let i = cursor + 1; i < lines.length; i++) {
+      const row = lines[i].match(rowPattern);
+      if (!row || fenced[i]) break;
+      if (row[1]) {
+        repeatedSelection ||= selected >= 0;
+        selected = options.length;
+      }
+      options.push({ label: row[2], detail: row[3] + ' steps', index: options.length });
+      end = i;
+    }
+    const empty = !options.length && /^No (?:matching )?(?:conversations|results)\b/i.test(lines[end + 1]?.trim() || '');
+    if (empty) end++;
+    // Leave a preview available for incomplete rows, but do not give them actionable offsets.
+    const tail = lines.slice(end + 1);
+    const gapped = tail.some(line => rowPattern.test(line));
+    if (tail.some((line, i) => !fenced[end + 1 + i] &&
+      (/^\s*[›❯>](?:\s|$)/.test(line) && !rowPattern.test(line) ||
+       NATIVE_MENU_HEADING_RE.test(line.trim()) || PAGER_CLOSE_FOOTER_RE.test(line)))) return null;
+    // A picker must be the last block. Keep the known two-line footer and partial row redraws.
+    if (!gapped && tail.some((line, i) => line.trim() && !NATIVE_MENU_FOOTER_RE.test(line) &&
+      !(i > 0 && NATIVE_MENU_FOOTER_RE.test(tail[i - 1]) && NATIVE_MENU_FOOTER_CONTINUATION_RE.test(line.trim())))) return null;
+    if (!options.length && !empty && query && !gapped) return null;
+    return { start, options, selected, query, usable: !gapped && !repeatedSelection && (empty || selected >= 0) };
+  }
+
+  function findAgyAskQuestion(lines, fenced = fencedLines(lines)) {
+    // Trim trailing blank / status / rule lines to inspect the live bottom block.
+    let end = lines.length - 1;
+    while (end >= 0) {
+      const t = lines[end].trim();
+      if (!t || RULE_RE.test(t) || /^(?:auto|plan|accept-edits|manual)\s*·\s*/i.test(t) || /^\?\s*for\s+shortcuts$/i.test(t)) {
+        end--;
+      } else break;
+    }
+    if (end < 1) return null;
+
+    // Locate optional navigation footer at the bottom of the question prompt.
+    let footerIdx = -1;
+    for (let i = end; i >= Math.max(0, end - 3); i--) {
+      if (fenced[i]) break;
+      const t = lines[i].trim();
+      if (NATIVE_MENU_FOOTER_RE.test(t) || /(?:enter\s+(?:confirm|submit|next|select)|esc\s+(?:cancel|dismiss|skip|back)|space\s+toggle)/i.test(t)) {
+        footerIdx = i;
+        break;
+      }
+    }
+    const footerLine = footerIdx >= 0 ? lines[footerIdx].trim() : '';
+    const contentEnd = footerIdx >= 0 ? footerIdx - 1 : end;
+
+    // Scan upward from contentEnd to find the question header (`Question 1/2: ...` or `? ...`).
+    const minScan = Math.max(0, contentEnd - 30);
+    let headerIdx = -1;
+    let progress = '';
+    let title = '';
+    for (let i = contentEnd; i >= minScan; i--) {
+      if (fenced[i]) break;
+      const t = lines[i].trim();
+      if (!t) continue;
+      // Stop if we cross back into completed dialogue output or a composer rule block.
+      if (RESPONSE_START_RE.test(t) || (RULE_RE.test(t) && i < contentEnd - 2)) break;
+      const qm = t.match(/^Question\s+(\d+\/\d+)\s*[:：]\s*(.+)$/i);
+      if (qm) {
+        headerIdx = i;
+        progress = qm[1];
+        title = qm[2].trim();
+        break;
+      }
+      const pm = t.match(/^\?\s+(.+)$/);
+      if (pm) {
+        headerIdx = i;
+        title = pm[1].trim();
+        break;
+      }
+    }
+    if (headerIdx < 0 || !title) return null;
+
+    // Must not have resumed dialogue after this question block.
+    if (footerIdx >= 0 && hasDialogueAfterMenu(lines, footerIdx)) return null;
+
+    const body = lines.slice(headerIdx + 1, contentEnd + 1);
+    const options = [];
+    let selected = -1;
+    let multiSelect = /(?:space|␣).*(?:toggle|select)|select\s+all|multiple/i.test(footerLine);
+    let writeInIndex = -1;
+    let writeInActive = false;
+    let writeInText = '';
+
+    for (let i = 0; i < body.length; i++) {
+      const raw = body[i];
+      const t = raw.trim();
+      if (!t || RULE_RE.test(t) || /^\(Select all that apply\)$/i.test(t) || /^Select all that apply/i.test(t)) {
+        if (/select\s+all/i.test(t)) multiSelect = true;
+        continue;
+      }
+      // Inline write-in input line rendered right below the Write-in option (`> ...` or `Type ...`)
+      if (writeInIndex >= 0 && options.length - 1 === writeInIndex && /^\s*(?:│\s*)?(?:>\s*|Type\b|输入)/i.test(raw) && !/^\s*[>›]?\s*(?:\[[ xX✓✔]\]|[☐☑]|\d+\.)/.test(raw)) {
+        writeInActive = true;
+        const cleaned = t.replace(/^[│>›\s]+/, '').trim();
+        if (cleaned && !/^(?:Type\b|Write-in\b|输入)/i.test(cleaned)) writeInText = cleaned;
+        continue;
+      }
+      const m = raw.match(QUESTION_OPTION_RE);
+      if (!m) continue;
+      const marker = m[1] || '';
+      const box = m[2] || '';
+      const num = m[3] || '';
+      const labelText = m[4].trim();
+      const wm = labelText.match(WRITE_IN_LABEL_RE);
+      // Require numbered options, checkboxes, or explicit Write-in/Other rows so plain prose never matches.
+      if (!num && !box && !wm) continue;
+      if (box) multiSelect = true;
+      const checked = Boolean(box && /[xX✓✔☑]/.test(box));
+      const isWriteIn = Boolean(wm);
+      const idx = options.length;
+      if (marker) selected = idx;
+      if (isWriteIn) {
+        writeInIndex = idx;
+        if (wm[1] !== undefined) {
+          writeInActive = true;
+          writeInText = wm[1].trim();
+        }
+      }
+      options.push({
+        label: num ? `${num}. ${labelText}` : labelText,
+        rawLabel: labelText,
+        index: idx,
+        checked,
+        isWriteIn
+      });
+    }
+
+    // Must look like an active interactive prompt: >=2 options (or explicit Write-in + footer), with a live selection or footer.
+    if (options.length < 2 && !(writeInIndex >= 0 && footerIdx >= 0)) return null;
+    if (selected < 0 && footerIdx < 0) return null;
+    if (selected < 0) selected = 0;
+    if (writeInIndex >= 0 && selected === writeInIndex && /enter\s+submit|esc\s+back|type/i.test(footerLine)) {
+      writeInActive = true;
+    }
+
+    return {
+      start: headerIdx,
+      end: footerIdx >= 0 ? footerIdx : contentEnd,
+      agent: 'agy',
+      kind: 'question',
+      title,
+      progress,
+      options,
+      selected,
+      axis: 'vertical',
+      multiSelect,
+      writeInIndex,
+      writeInActive,
+      writeInText,
+      confirmLabel: writeInActive ? '发送自定义回答' : (multiSelect ? '提交选中项' : '确认选择'),
+      signature: JSON.stringify(['agy', 'question', title, progress, multiSelect, writeInActive, options.map(o => [o.label, o.checked])])
+    };
+  }
+
+  function detectActiveOverlay(splitPlain, agent) {
     let footerIdx = -1;
     let footerEnd = -1;
     let closeKey = '\x1b';
     const fenceByLine = fencedLines(splitPlain);
+    const conversations = agent === 'agy' && findAgyConversations(splitPlain, fenceByLine);
+    const askQuestion = agent === 'agy' && findAgyAskQuestion(splitPlain, fenceByLine);
     for (let i = 0; i < splitPlain.length; i++) {
       if (fenceByLine[i]) continue;
       const t = splitPlain[i].trim();
@@ -334,7 +574,7 @@
         // Some footers (e.g., AGY /resume, Codex /resume) wrap onto a second key-hint line.
         if (i + 1 < splitPlain.length) {
           const nextT = splitPlain[i + 1].trim();
-          if (/^(?:tab\s+Switch\s+Tab|(?:\^[a-z]|↑\/↓)\s+\S)/i.test(nextT)) footerEnd = i + 1;
+          if (NATIVE_MENU_FOOTER_CONTINUATION_RE.test(nextT)) footerEnd = i + 1;
         }
       } else if (PAGER_CLOSE_FOOTER_RE.test(t)) {
         const prev1 = i > 0 ? splitPlain[i - 1] : '';
@@ -345,6 +585,16 @@
           closeKey = 'q';
         }
       }
+    }
+    if (askQuestion && askQuestion.start >= (conversations ? conversations.start : -1)) {
+      return {
+        menuActive: askQuestion.progress ? `Question ${askQuestion.progress}: ${askQuestion.title}` : askQuestion.title,
+        menuStart: askQuestion.start,
+        menuCloseKey: '\x1b'
+      };
+    }
+    if (conversations && conversations.start > footerIdx) {
+      return { menuActive: 'Conversations', menuStart: conversations.start, menuCloseKey: '\x1b' };
     }
     if (footerIdx < 0 || hasDialogueAfterMenu(splitPlain, footerEnd)) {
       return { menuActive: '', menuStart: -1, menuCloseKey: '\x1b' };
@@ -476,7 +726,7 @@
     // Native pickers and pagers share prompt markers with dialogue. Remove any recognized
     // trailing interactive overlay when its navigation footer is present, outside code fences.
     const agent = detectAgentKind(cmd, splitPlain, meta);
-    const overlay = agent ? detectActiveOverlay(splitPlain) : { menuActive: '', menuStart: -1, menuCloseKey: '\x1b' };
+    const overlay = agent ? detectActiveOverlay(splitPlain, agent) : { menuActive: '', menuStart: -1, menuCloseKey: '\x1b' };
     const menuActive = overlay.menuActive;
     const menuCloseKey = overlay.menuCloseKey;
     if (menuActive && overlay.menuStart >= 0) {
@@ -497,7 +747,7 @@
         }
       }
     }
-    let { rawLines, plainLines } = stripBottomChrome(splitRaw, splitPlain, agent);
+    let { rawLines, plainLines, taskState } = stripBottomChrome(splitRaw, splitPlain, agent);
     const {slashOutput, slashOutputAnsi, start: slashStart} = extractTrailingSlashOutput(rawLines, plainLines, menuActive ? '' : agent);
     if (slashStart >= 0) {
       rawLines = rawLines.slice(0, slashStart);
@@ -527,7 +777,7 @@
         // Collect indented wrapped continuation lines belonging to the same user prompt.
         const promptStyled = /\x1b\[(?:1|38;|48;)/.test(rawLine);
         const promptHasBg = /\x1b\[48;/.test(rawLine);
-        const codexBg = hit.kind === 'codex' ? terminalBackground(rawLine, plainLine.indexOf(hit.text)) : '';
+        const codexBg = (hit.kind === 'codex' || hit.kind === 'claude') ? terminalBackground(rawLine, plainLine.indexOf(hit.text)) : '';
         let previousBg = codexBg ? terminalBackground(rawLine, Infinity) : '';
         while (i + 1 < rawLines.length) {
           const nextRaw = rawLines[i + 1];
@@ -562,12 +812,11 @@
     const INTERACTIVE_SLASH_ONLY_RE = /^\/(?:model|effort|resume|config|settings|mcp|skills|theme|permissions|agents|help|status|compact|credits|context|tasks|diff|usage|clear|new|copy|rename|fork|rewind|plan|vim|fast|approve|ps|pwd)(?:\s+\S.*)?$/i;
     const SLASH_EXIT_REPLY_RE = /^\s*⎿\s+(?:Exited\s+\/\S+\s+command|Cancelled|No\s+.*)\s*$/i;
     const SLASH_AC_GHOST_RE = /^\s*↑\/↓\s+Navigate\s*·\s*enter\s+Select\b/i;
-    const filteredTurns = turns.filter((t, idx) => {
+    const filteredTurns = turns.filter(t => {
       const p = String(t.prompt || '').trim();
       const r = String(t.reply || '').trim();
       if (INTERACTIVE_SLASH_ONLY_RE.test(p)) {
-        if (SLASH_EXIT_REPLY_RE.test(r)) return false;
-        if (!r && (menuActive || idx < turns.length - 1 || turns.length > 1)) return false;
+        if (!r || SLASH_EXIT_REPLY_RE.test(r)) return false;
         if (r && SLASH_AC_GHOST_RE.test(r)) return false;
       }
       return true;
@@ -588,6 +837,7 @@
     return {
       agent,
       model,
+      taskState,
       menuActive,
       menuCloseKey,
       slashOutput,
@@ -606,7 +856,25 @@
 
   // Only known, currently displayed CLI pickers become actionable web controls.
   function parseNativeMenu(text, agent) {
-    const lines = stripAnsi(text).split('\n');
+    const rawLines = String(text || '').split('\n');
+    const lines = rawLines.map(stripAnsi);
+    if (agent === 'agy') {
+      const askQuestion = findAgyAskQuestion(lines);
+      if (askQuestion) {
+        const { start: _s, end: _e, ...menu } = askQuestion;
+        return menu;
+      }
+      const conversations = findAgyConversations(lines);
+      if (conversations?.usable) {
+        const { start, options, selected, query } = conversations;
+        const tabs = rawLines[start];
+        return {
+          agent, kind: 'conversations', title: 'Conversations', options, selected, query,
+          axis: 'vertical', confirmLabel: '确认选择',
+          signature: JSON.stringify([agent, 'Conversations', tabs, query, options.map(o => [o.label, o.detail])])
+        };
+      }
+    }
     const titles = agent === 'codex' ? {
       'Select Model and Effort':'model', 'Select Model':'model',
       'Select Reasoning Effort':'effort', 'Update Model Permissions':'permissions',

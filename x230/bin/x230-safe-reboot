@@ -28,7 +28,7 @@ echo "=== X230 重启前安全检查 ($(date '+%F %T')) ==="
 
 # 1. 检查正在执行的包管理或备份任务（绝对禁止打断）
 [ -e /var/lib/pacman/db.lck ] && blockers+=("存在 /var/lib/pacman/db.lck（pacman 正在运行或上次中断）")
-for proc in pacman paru restic mkinitcpio dsh-nightly-roll; do
+for proc in pacman paru restic rclone mkinitcpio dsh-nightly-roll; do
   if pgrep -x "$proc" >/dev/null 2>&1; then
     blockers+=("正在运行关键任务进程: $proc")
   fi
@@ -52,14 +52,23 @@ if [ -n "$sess_hits" ]; then
 fi
 
 # 3. 校验 /boot 启动关键件（防止更新内核失败或配置丢失导致重启变砖）
-for f in /boot/vmlinuz-linux /boot/initramfs-linux.img /boot/intel-ucode.img /boot/loader/entries/arch.conf; do
+boot_req=(/boot/intel-ucode.img /boot/loader/loader.conf)
+if pacman -Q linux-lts >/dev/null 2>&1; then
+  boot_req+=(/boot/vmlinuz-linux-lts /boot/initramfs-linux-lts.img /boot/loader/entries/arch-lts.conf)
+fi
+if pacman -Q linux >/dev/null 2>&1; then
+  boot_req+=(/boot/vmlinuz-linux /boot/initramfs-linux.img /boot/loader/entries/arch.conf)
+fi
+for f in "${boot_req[@]}"; do
   if [ ! -s "$f" ]; then
     blockers+=("启动关键文件缺失或为空: $f")
   fi
 done
-init_size=$(stat -c %s /boot/initramfs-linux.img 2>/dev/null || echo 0)
+init_target="/boot/initramfs-linux-lts.img"
+[ ! -s "$init_target" ] && init_target="/boot/initramfs-linux.img"
+init_size=$(stat -c %s "$init_target" 2>/dev/null || echo 0)
 if [ "$init_size" -lt 10485760 ]; then
-  blockers+=("/boot/initramfs-linux.img 体积异常过小 (${init_size}B < 10MB)")
+  blockers+=("${init_target} 体积异常过小 (${init_size}B < 10MB)")
 fi
 boot_avail_mb=$(df -Pm /boot | awk 'NR==2{print $4}')
 [ "${boot_avail_mb:-0}" -lt 150 ] && warnings+=("/boot 可用空间偏低: ${boot_avail_mb}MB")
@@ -100,8 +109,6 @@ fi
 echo "正在导出系统状态清单与 DSH 快照..."
 sudo /usr/local/bin/x230-backup-state /home/zts/backups/system-state >/dev/null || true
 sudo systemctl start dsh-snapshot.service || true
-curl -s -H "Title: X230 即将执行安全重启" -H "Tags: arrows_counterclockwise" \
-  -d "已通过安全门禁，开始重启 ($(date '+%F %T'))" "http://127.0.0.1:2586/x230-<REDACTED_TOPIC>" >/dev/null || true
 
 sync
 echo "触发重启..."

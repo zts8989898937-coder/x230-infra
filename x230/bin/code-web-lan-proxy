@@ -1,49 +1,176 @@
 #!/usr/bin/env node
 // TLS reverse proxy: 0.0.0.0:8444 -> 127.0.0.1:8443 (VS Code serve-web)
-const https = require('https'), http = require('http'), net = require('net'), fs = require('fs');
+const https = require('https');
+const http = require('http');
+const net = require('net');
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
+
 const cert = fs.readFileSync('/etc/ssl/code-lan/cert.pem');
 const key  = fs.readFileSync('/etc/ssl/code-lan/key.pem');
-const UP_HOST = '127.0.0.1', UP_PORT = 8443;
-const path = require('path');
-// 局域网入口本地提供翻译文件（否则界面回退英文）
+const UP_HOST = '127.0.0.1';
+const UP_PORT = 8443;
 const NLS_ROOT = '/usr/local/share/vscode-nls';
 
-function upstreamHeaders(h) {
-  const o = { ...h };
-  // 保留原始 Host/Origin，避免服务端 remote authority 校验失败
-  return o;
+const agent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30000,
+  maxSockets: 64,
+  maxFreeSockets: 16,
+});
+
+function acceptsGzip(req) {
+  const ae = String(req.headers['accept-encoding'] || '');
+  const m = ae.match(/\bgzip\b(?:\s*;\s*q=([0-9.]+))?/i);
+  if (!m) return false;
+  if (m[1] !== undefined && parseFloat(m[1]) === 0) return false;
+  return true;
+}
+
+function shouldGzip(req, headers) {
+  if (headers['content-encoding']) return false;
+  if (!acceptsGzip(req)) return false;
+  const ct = String(headers['content-type'] || '').toLowerCase();
+  return /^(text\/|application\/(javascript|x-javascript|json|wasm)|image\/svg\+xml)/.test(ct);
 }
 
 const server = https.createServer({ cert, key }, (req, res) => {
-  if (req.url.startsWith('/code/nls/')) {
-    const rel = decodeURIComponent(req.url.slice('/code/nls/'.length).split('?')[0]);
-    const f = path.join(NLS_ROOT, rel);
-    if (!f.startsWith(NLS_ROOT)) { res.writeHead(403); return res.end(); }
-    return fs.readFile(f, (e, buf) => {
-      if (e) { res.writeHead(404, {'content-type':'text/plain'}); return res.end('not found'); }
-      res.writeHead(200, {'content-type':'text/javascript; charset=utf-8','cache-control':'public, max-age=3600'});
+  const qIdx = req.url.indexOf('?');
+  const urlPath = qIdx >= 0 ? req.url.slice(0, qIdx) : req.url;
+  const qs = qIdx >= 0 ? req.url.slice(qIdx) : '';
+
+  if (urlPath === '/' || urlPath === '/code') {
+    res.writeHead(302, { Location: '/code/' + qs });
+    return res.end();
+  }
+
+  if (urlPath === '/ca.crt') {
+    return fs.readFile('/etc/ssl/code-lan/rootCA.crt', (e, buf) => {
+      if (e) { res.writeHead(404); return res.end('not found'); }
+      res.writeHead(200, { 'content-type': 'application/x-x509-ca-cert', 'content-disposition': 'attachment; filename="x230-lan-rootCA.crt"' });
       res.end(buf);
     });
   }
-  const p = http.request({ host: UP_HOST, port: UP_PORT, path: req.url, method: req.method, headers: upstreamHeaders(req.headers) }, (pr) => {
-    res.writeHead(pr.statusCode, pr.headers);
-    pr.pipe(res);
+
+  if (urlPath.startsWith('/code/nls/')) {
+    let rel;
+    try {
+      rel = decodeURIComponent(urlPath.slice('/code/nls/'.length));
+    } catch (_) {
+      res.writeHead(400, { 'content-type': 'text/plain' });
+      return res.end('bad request');
+    }
+    if (rel.includes('\0')) {
+      res.writeHead(400, { 'content-type': 'text/plain' });
+      return res.end('bad request');
+    }
+    const f = path.resolve(NLS_ROOT, rel);
+    if (!f.startsWith(NLS_ROOT + path.sep)) {
+      res.writeHead(403);
+      return res.end();
+    }
+    return fs.readFile(f, (e, buf) => {
+      if (e) {
+        res.writeHead(404, { 'content-type': 'text/plain' });
+        return res.end('not found');
+      }
+      const headers = {
+        'content-type': 'text/javascript; charset=utf-8',
+        'cache-control': 'public, max-age=86400',
+        'vary': 'Accept-Encoding',
+      };
+      if (acceptsGzip(req)) {
+        headers['content-encoding'] = 'gzip';
+        zlib.gzip(buf, (ze, gz) => {
+          if (ze) { res.writeHead(500); return res.end(); }
+          res.writeHead(200, headers);
+          res.end(gz);
+        });
+      } else {
+        res.writeHead(200, headers);
+        res.end(buf);
+      }
+    });
+  }
+
+  const fwdHeaders = { ...req.headers };
+  const isSafeNav = req.method === 'GET' || req.method === 'HEAD';
+  const hasToken = /[?&]tkn=/.test(qs) || /\bvscode-tkn=/.test(String(req.headers.cookie || ''));
+  if (isSafeNav && hasToken && fwdHeaders['sec-fetch-site'] === 'cross-site') {
+    fwdHeaders['sec-fetch-site'] = 'same-origin';
+  }
+
+  const upReq = http.request({
+    agent,
+    host: UP_HOST,
+    port: UP_PORT,
+    path: req.url,
+    method: req.method,
+    headers: fwdHeaders,
+    timeout: 30000,
+  }, (upRes) => {
+    const headers = { ...upRes.headers };
+    if (headers.location === '/code') {
+      headers.location = '/code/';
+    }
+    if (headers['set-cookie']) {
+      const arr = Array.isArray(headers['set-cookie']) ? headers['set-cookie'] : [headers['set-cookie']];
+      headers['set-cookie'] = arr.map(c => c.replace(/SameSite=Strict/gi, 'SameSite=Lax'));
+    }
+    upRes.on('error', () => {
+      if (!res.destroyed) res.destroy();
+    });
+    if (upRes.statusCode !== 204 && upRes.statusCode !== 304 && shouldGzip(req, headers)) {
+      delete headers['content-length'];
+      headers['content-encoding'] = 'gzip';
+      headers['vary'] = headers['vary'] ? `${headers['vary']}, Accept-Encoding` : 'Accept-Encoding';
+      res.writeHead(upRes.statusCode, headers);
+      const gz = zlib.createGzip({ level: 5 });
+      gz.on('error', () => { if (!res.destroyed) res.destroy(); });
+      upRes.pipe(gz).pipe(res);
+    } else {
+      res.writeHead(upRes.statusCode, headers);
+      upRes.pipe(res);
+    }
   });
-  p.on('error', () => { try { res.writeHead(502); res.end('bad gateway'); } catch (e) {} });
-  req.pipe(p);
+
+  upReq.on('timeout', () => upReq.destroy(new Error('upstream timeout')));
+  upReq.on('error', () => {
+    if (!res.headersSent) {
+      res.writeHead(502, { 'content-type': 'text/plain' });
+    }
+    res.end('bad gateway');
+  });
+  req.on('aborted', () => upReq.destroy());
+  req.pipe(upReq);
 });
 
 server.on('upgrade', (req, socket, head) => {
+  socket.setTimeout(0);
+  socket.setNoDelay(true);
   const up = net.connect(UP_PORT, UP_HOST, () => {
+    up.setTimeout(0);
+    up.setNoDelay(true);
     const lines = [`${req.method} ${req.url} HTTP/1.1`];
-    const h = upstreamHeaders(req.headers);
-    for (const [k, v] of Object.entries(h)) lines.push(`${k}: ${Array.isArray(v) ? v.join(', ') : v}`);
+    for (const [k, v] of Object.entries(req.headers)) {
+      lines.push(`${k}: ${Array.isArray(v) ? v.join(', ') : v}`);
+    }
     up.write(lines.join('\r\n') + '\r\n\r\n');
     if (head && head.length) up.write(head);
-    up.pipe(socket); socket.pipe(up);
+    up.pipe(socket);
+    socket.pipe(up);
   });
-  up.on('error', () => socket.destroy());
-  socket.on('error', () => up.destroy());
+  const cleanup = () => {
+    if (!up.destroyed) up.destroy();
+    if (!socket.destroyed) socket.destroy();
+  };
+  up.on('error', cleanup);
+  up.on('close', cleanup);
+  socket.on('error', cleanup);
+  socket.on('close', cleanup);
 });
 
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 server.listen(8444, '0.0.0.0', () => console.log('code-web-lan-proxy on 0.0.0.0:8444 -> 127.0.0.1:8443'));
