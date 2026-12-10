@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""feishu-send —— 统一飞书消息发送器
+
+相比各脚本里各写一份的发送函数，这里补齐了：
+  1. tenant_access_token 缓存（不再每条消息都换一次 token）
+  2. 网络错误 / 5xx / token 失效的指数退避重试
+  3. 长文本按行切分，避免单条超限被拒
+  4. 短时间内的重复内容去重（防止守护脚本抖动刷屏）
+  5. 纯文本发送，URL 保持完整可点
+
+用法：
+  feishu-send "正文"                 发一条
+  echo 正文 | feishu-send           从标准输入读
+  feishu-send --file 报告.md         从文件读
+  feishu-send --title 标题 "正文"    加一行标题
+  --no-dedupe                       跳过去重
+  --quiet                           成功不打印
+  --dry-run                         只打印，不真发
+
+退出码：0 成功；1 失败（含重试耗尽）。
+"""
+
+import hashlib
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+SS = os.path.expanduser("~/.dsh/feishu-im")
+STATE = os.path.join(SS, "state.json")
+TOKEN_CACHE = os.path.join(SS, "token-cache.json")
+LEDGER = os.path.join(SS, "send-ledger.json")
+
+CHUNK = 3000            # 单条正文上限（字符）
+DEDUPE_WINDOW = 300     # 去重窗口（秒）
+RETRIES = 4
+BACKOFF = (2, 4, 8)     # 第 1 次失败后等 2s，依次翻倍
+
+TOKEN_URL = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
+MSG_URL = "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id"
+
+# 飞书需要直连，不吃代理环境变量
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def die(msg, code=1):
+    print(f"feishu-send: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path, data, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def request_json(url, payload, token=None, timeout=15):
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    with _opener.open(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def get_token(state, force=False):
+    """优先用缓存；快过期或调用方要求刷新时才重新申请。"""
+    now = int(time.time())
+    if not force:
+        cache = load_json(TOKEN_CACHE) or {}
+        if cache.get("token") and cache.get("expire_at", 0) - now > 300:
+            return cache["token"]
+
+    resp = request_json(TOKEN_URL, {
+        "app_id": state["appId"],
+        "app_secret": state["appSecret"],
+    })
+    if resp.get("code") != 0:
+        raise RuntimeError(f"取 token 失败 code={resp.get('code')} msg={resp.get('msg')}")
+    token = resp["tenant_access_token"]
+    expire = int(resp.get("expire", 7200))
+    save_json(TOKEN_CACHE, {"token": token, "expire_at": now + expire})
+    return token
+
+
+def recent_duplicate(text):
+    """同一内容在窗口内已经发过就跳过。"""
+    now = int(time.time())
+    h = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    ledger = load_json(LEDGER) or []
+    ledger = [e for e in ledger if now - e.get("at", 0) < DEDUPE_WINDOW]
+    dup = any(e.get("h") == h for e in ledger)
+    ledger.append({"h": h, "at": now})
+    save_json(LEDGER, ledger[-50:])
+    return dup
+
+
+def split_text(text, limit=CHUNK):
+    """按行切分，尽量在段落边界断开，并标出续接序号。"""
+    if len(text) <= limit:
+        return [text]
+    chunks, buf = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if len(buf) + len(line) + 1 > limit:
+            chunks.append(buf)
+            buf = line
+        else:
+            buf = f"{buf}\n{line}" if buf else line
+    if buf:
+        chunks.append(buf)
+    total = len(chunks)
+    return [f"（{i}/{total}）\n{c}" for i, c in enumerate(chunks, 1)]
+
+
+def send_one(state, text, token_hint=None):
+    token = token_hint or get_token(state)
+    payload = {
+        "receive_id": state["homeChatId"],
+        "msg_type": "text",
+        "content": json.dumps({"text": text}, ensure_ascii=False),
+    }
+    resp = request_json(MSG_URL, payload, token=token)
+    code = resp.get("code")
+    # token 失效：刷新后重试一次
+    if code in (99991663, 99991661, 99991664):
+        token = get_token(state, force=True)
+        resp = request_json(MSG_URL, payload, token=token)
+        code = resp.get("code")
+    return code, resp
+
+
+def main(argv):
+    args = [a for a in argv[1:]]
+    dedupe = True
+    quiet = False
+    dry = False
+    title = None
+    text = None
+    src_file = None
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--no-dedupe":
+            dedupe = False
+        elif a == "--quiet":
+            quiet = True
+        elif a == "--dry-run":
+            dry = True
+        elif a == "--title":
+            i += 1
+            title = args[i] if i < len(args) else ""
+        elif a == "--file":
+            i += 1
+            src_file = args[i] if i < len(args) else None
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        else:
+            text = a if text is None else text + "\n" + a
+        i += 1
+
+    if src_file:
+        try:
+            with open(src_file, encoding="utf-8") as f:
+                text = f.read()
+        except OSError as e:
+            die(f"读不到文件 {src_file}: {e}")
+    if text is None and not sys.stdin.isatty():
+        text = sys.stdin.read()
+    if not text or not text.strip():
+        die("没有内容可发", 2)
+
+    if title:
+        text = f"{title}\n" + "─" * 12 + f"\n{text}"
+
+    state = load_json(STATE)
+    if not state or "appId" not in state:
+        die(f"读不到飞书状态文件 {STATE}")
+
+    if dedupe and recent_duplicate(text):
+        if not quiet:
+            print("feishu-send: 窗口内重复内容，已跳过")
+        return 0
+
+    chunks = split_text(text)
+    if dry:
+        print(f"[dry-run] 将发送 {len(chunks)} 条，共 {len(text)} 字：")
+        print(chunks[0][:500])
+        return 0
+
+    token = None
+    last_err = "未知错误"
+    for attempt in range(RETRIES):
+        try:
+            token = get_token(state)
+            ok = True
+            for idx, chunk in enumerate(chunks):
+                code, resp = send_one(state, chunk, token)
+                if code != 0:
+                    last_err = f"code={code} msg={resp.get('msg')}"
+                    # 业务错误重试没意义，除非是限流
+                    if code in (99991400, 11232, 11233):   # 限流
+                        ok = False
+                        break
+                    die(f"发送失败：{last_err}")
+                if idx + 1 < len(chunks):
+                    time.sleep(0.3)
+            if ok:
+                if not quiet:
+                    print(f"feishu-send: 已发送 {len(chunks)} 条")
+                return 0
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+        if attempt < RETRIES - 1:
+            time.sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
+
+    die(f"重试 {RETRIES} 次后仍失败：{last_err}")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
