@@ -1,0 +1,35 @@
+# Clash Verge Rev 的 Merge 覆写示例：TUN 纯 system 栈、纯 IPv4、局域网与 Tailscale 段不进隧道。
+# 注意：改完必须重启 Clash Verge，才会重新生成运行配置。
+ipv6: false
+interface-name: en0
+global-client-fingerprint: chrome
+geodata-loader: standard
+tcp-concurrent: true
+unified-delay: true
+find-process-mode: strict
+keep-alive-idle: 15
+keep-alive-interval: 15
+keep-alive-disable: false
+profile:
+  store-selected: true
+  store-fake-ip: true
+tun:
+  stack: system
+  mtu: 9000
+  auto-route: true
+  auto-detect-interface: false
+  strict-route: false
+  dns-hijack:
+  - any:53
+  - tcp://any:53
+  route-exclude-address:
+  - 192.168.0.0/16
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 100.64.0.0/10
+  - 127.0.0.0/8
+  - 169.254.0.0/16
+  - 224.0.0.0/4
+  - 255.255.255.255/32
+lan-allowed-ips:
+- 0.0.0.0/0

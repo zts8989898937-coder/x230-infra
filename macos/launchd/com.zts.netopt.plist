@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.netopt</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>/usr/sbin/sysctl -w kern.ipc.maxsockbuf=33554432 kern.ipc.somaxconn=2048 net.inet.tcp.sendspace=524288 net.inet.tcp.recvspace=524288 net.inet.tcp.autorcvbufmax=16777216 net.inet.tcp.autosndbufmax=16777216 net.inet.tcp.autosndbufinc=65536 net.inet.tcp.mssdflt=1440 net.inet.tcp.win_scale_factor=8 net.inet.tcp.delayed_ack=2 net.inet.tcp.keepidle=600000 net.inet.tcp.keepintvl=15000 net.inet.tcp.keepcnt=4 net.inet.tcp.blackhole=2 net.inet.udp.recvspace=4194304 net.inet.udp.maxdgram=65535 net.inet.udp.blackhole=1</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/var/log/zts-netopt.log</string>
+	<key>StandardOutPath</key>
+	<string>/var/log/zts-netopt.log</string>
+</dict>
+</plist>

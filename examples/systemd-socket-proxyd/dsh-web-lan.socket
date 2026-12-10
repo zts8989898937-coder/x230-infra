@@ -1,0 +1,9 @@
+# 让只监听回环/Tailscale 的 Web 服务多一个局域网入口，
+# 不必把服务本身改成 0.0.0.0（多数 Web 面板会直接拒绝绑定通配地址）。
+[Socket]
+ListenStream=192.168.1.120:3080
+Accept=no
+Backlog=256
+
+[Install]
+WantedBy=sockets.target

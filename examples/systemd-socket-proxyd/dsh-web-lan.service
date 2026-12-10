@@ -1,0 +1,5 @@
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=infinity 100.64.0.10:3080
+PrivateTmp=yes
+Restart=on-failure
+RestartSec=3
