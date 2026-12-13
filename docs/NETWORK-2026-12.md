@@ -73,3 +73,10 @@ default_server → 再查业务代码里的硬编码。只改 nginx 不改代码
 - X230 加了 BBR + fq、调了 `netdev_max_backlog` 与 nf_conntrack 容量。
 - 跨机房：HK ↔ RN 走 UDP 有明显限速（WireGuard 实测 545 ms / 0.8 MB/s），
   所以保留 VLESS+Vision TCP，不要换成 WireGuard。
+
+## 6. 2026-12-13 补充：AnyTLS 预热接力、AI 出口固定与本地无线优化
+
+- **AnyTLS 预热连接池与去双层 TLS**：在香港与东京节点间建立服务端 AnyTLS 预热池（`min_idle_session=4`），并在服务端完成 HK → JP → 美区（美中 / 美东）接力，同时东京直连中转改为服务端直转消除客户端双层 TLS 套娃。实测港日美中接力首包 534 ms、单流 6.29 Mbps；对东京直连测试 Hysteria2（UDP）握手失败（ERR 35），确认跨海 UDP 抖动仍明显，继续以 TCP/AnyTLS 为主。
+- **AI 出口收口与防抖**：四端（桌面主力、常驻服务器、手机、平板）统一把 AI 相关流量锁到单一美区落地的多条中转链路优先、次选美东降级、末尾 `REJECT`，避免跨州并发与 IP 跳变触发风控；容灾探测收敛为 `interval=300s`、`max-failed-times=3`，并将 AI 落地节点移出下载调度组以保持出口洁净。
+- **macOS DNS 劫持边界**：系统 DNS 若指向局域网路由器地址，部分查询会绕过 TUN `dns-hijack`；改为公共递归 DNS 并固定 `auto-detect-interface: false` 与物理网卡名后，fake-ip 与直连分流恢复一致。
+- **局域网 5 GHz 频宽**：路由器 5 GHz（非 DFS 信道 149）由 HE40 升至 HE80，协商速率由 573 Mbps 翻倍至 1201 Mbps，有线零中断。

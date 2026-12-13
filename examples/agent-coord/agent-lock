@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""agent-lock: 张钿思本机多 Agent 防冲突与分类日志管理工具。"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import coord_core as core  # noqa: E402
+
+
+def _fmt_age(sec: int) -> str:
+    if sec < 60:
+        return f"{sec}秒前"
+    if sec < 3600:
+        return f"{sec // 60}分钟前"
+    return f"{sec // 3600}小时前"
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    st = core.get_status(limit_messages=10)
+    print(f"=== 多会话协同状态（已自动清理过期锁: {st['cleaned_stale_locks']}）===")
+
+    print(f"\n[活跃会话: {len(st['sessions'])}]")
+    if not st["sessions"]:
+        print("  (暂无登记会话)")
+    for s in st["sessions"]:
+        sid = s["session_id"][:8]
+        state = "干活中" if s["status"] == "working" else "空闲"
+        summary = f" | {s['summary']}" if s["summary"] else ""
+        print(f"  - {s['agent_type']}({s['tty']}, PID {s['pid']}, {sid}) [{state}, {_fmt_age(s['age_seconds'])}]{summary}")
+
+    print(f"\n[当前持有锁: {len(st['locks'])}]")
+    if not st["locks"]:
+        print("  (当前无互斥锁)")
+    for lk in st["locks"]:
+        mode = "持久锁" if lk["mode"] == "manual" else "自动锁"
+        reason = f" | {lk['reason']}" if lk["reason"] else ""
+        print(
+            f"  - {lk['scope']}  <- {lk['agent_type']}({lk['tty']}, PID {lk['pid']}, {mode}, 剩余 {lk['ttl_left']}s){reason}"
+        )
+
+    print(f"\n[近期改动记录（30分钟内）: {len(st['recent_touches'])}]")
+    if not st["recent_touches"]:
+        print("  (无)")
+    for t in st["recent_touches"][:8]:
+        note = f" | {t['summary']}" if t["summary"] else ""
+        print(f"  - {t['scope']}  ({_fmt_age(t['age_seconds'])}, {t['tty']}){note}")
+
+    if st["messages"]:
+        print(f"\n[近期协同广播: {len(st['messages'])}]")
+        for m in st["messages"][-5:]:
+            sc = f"[{m['scope']}] " if m["scope"] else ""
+            print(f"  - #{m['id']} ({_fmt_age(m['age_seconds'])}, {m['from_tty']}) {sc}{m['body']}")
+    return 0
+
+
+def cmd_claim(args: argparse.Namespace) -> int:
+    pid, agent_type, tty = core.detect_agent_process(prefer_shell=True)
+    if args.agent:
+        agent_type = args.agent.lower()
+    sid = f"{agent_type}:{pid}"
+    scope = core.normalize_user_scope(args.scope, os.getcwd())
+    core.touch_session(sid, agent_type, pid, tty, os.getcwd(), args.note or f"锁定 {scope}", "working")
+    res = core.acquire_scopes(
+        session_id=sid,
+        scopes=[scope],
+        agent_type=agent_type,
+        pid=pid,
+        tty=tty,
+        reason=args.note or "手动声明独占锁",
+        mode="manual",
+        ttl=float(args.ttl),
+    )
+    if res["ok"]:
+        print(f"已锁定：{scope}（持有者 {agent_type}/{tty}, PID {pid}, TTL {args.ttl}s）")
+        return 0
+    c = res["conflicts"][0]
+    print(f"锁定失败：{scope} 正被 {c['agent_type']}({c['tty']}, PID {c['pid']}) 占用（{c['reason'] or '无备注'}）")
+    return 1
+
+
+def cmd_release(args: argparse.Namespace) -> int:
+    pid, agent_type, tty = core.detect_agent_process(prefer_shell=True)
+    sid = f"{agent_type}:{pid}"
+    scope = core.normalize_user_scope(args.scope, os.getcwd()) if args.scope else None
+    res = core.release_locks(session_id=sid, scope=scope, force=False, pid=pid, agent_type=agent_type, tty=tty)
+    print(f"已释放 {res['released']} 把锁：{res.get('scopes', [])}")
+    return 0
+
+
+def cmd_unlock(args: argparse.Namespace) -> int:
+    pid, agent_type, tty = core.detect_agent_process(prefer_shell=True)
+    if args.scope == "--all":
+        st = core.get_status()
+        cnt = 0
+        for lk in st["locks"]:
+            r = core.release_locks(scope=lk["scope"], force=True, pid=pid, agent_type=agent_type, tty=tty)
+            cnt += r["released"]
+        print(f"已强制清空全部锁，共 {cnt} 把。")
+        return 0
+    scope = core.normalize_user_scope(args.scope, os.getcwd())
+    res = core.release_locks(scope=scope, force=True, pid=pid, agent_type=agent_type, tty=tty)
+    print(f"已强制解锁 {scope}（释放 {res['released']} 把）。")
+    return 0
+
+
+def cmd_say(args: argparse.Namespace) -> int:
+    pid, agent_type, tty = core.detect_agent_process(prefer_shell=True)
+    if args.agent:
+        agent_type = args.agent.lower()
+    scope = core.normalize_user_scope(args.scope, os.getcwd()) if args.scope else ""
+    res = core.post_message(f"{agent_type}:{pid}", tty, args.message, scope=scope, agent_type=agent_type, pid=pid)
+    print(f"已广播消息 #{res['id']}：{res['body']}")
+    return 0
+
+
+def cmd_clean(_args: argparse.Namespace) -> int:
+    st = core.get_status()
+    print(f"清理完成：已清除 {st['cleaned_stale_locks']} 把失效/僵尸锁；当前有效锁 {len(st['locks'])} 把。")
+    return 0
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    data = core.query_events(
+        day=args.date,
+        agent_type=args.agent or "",
+        category=args.cat or "",
+        scope_contains=args.scope or "",
+        outcome=args.outcome or "",
+        limit=args.limit,
+    )
+    print(f"=== 多 Agent 分类日志（日期: {data['day']} | 目录: {data['log_dir']}）===")
+    by_a = data["stats"]["by_agent"]
+    by_c = data["stats"]["by_category"]
+    a_str = ", ".join(f"{k}:{v}" for k, v in by_a.items()) if by_a else "无"
+    c_str = ", ".join(f"{k}:{v}" for k, v in by_c.items()) if by_c else "无"
+    print(f"按 Agent 统计: {a_str}")
+    print(f"按分类统计:    {c_str}")
+    if args.stats:
+        return 0
+
+    print(f"\n[匹配记录: {data['count']} 条]")
+    if not data["events"]:
+        print("  (无匹配日志)")
+        return 0
+    for ev in data["events"]:
+        hms = ev["time"].split(" ")[-1]
+        sc = f" [{ev['scope']}]" if ev["scope"] else ""
+        det = f" | {ev['detail']}" if ev["detail"] else ""
+        print(f"  {hms} [{ev['agent_type']}/{ev['tty']}] [{ev['category']}:{ev['action']}/{ev['outcome']}]{sc}{det}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="agent-lock", description="多 Agent 会话防冲突与分类日志管理工具")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("status", help="查看当前活跃会话、持锁与协同广播")
+
+    p_claim = sub.add_parser("claim", help="手动声明持久独占锁")
+    p_claim.add_argument("scope", help="目录路径或服务名（如 webterm / hk-vps / docker-webapps）")
+    p_claim.add_argument("note", nargs="?", default="", help="任务备注")
+    p_claim.add_argument("--ttl", type=int, default=1800, help="锁有效期（秒），默认 1800")
+    p_claim.add_argument("--agent", default="", help="显式指定 Agent 标识（如 dsh / codex / opencode）")
+
+    p_rel = sub.add_parser("release", help="释放当前终端持有的锁")
+    p_rel.add_argument("scope", nargs="?", default="", help="可选：只释放指定 scope")
+
+    p_un = sub.add_parser("unlock", help="强制解锁（处理卡住的锁，支持 --all）")
+    p_un.add_argument("scope", help="要解锁的 scope/路径，或 --all")
+
+    p_say = sub.add_parser("say", help="向所有在线 Agent 广播一句话")
+    p_say.add_argument("message", help="广播内容")
+    p_say.add_argument("--scope", default="", help="关联资源范围（可选）")
+    p_say.add_argument("--agent", default="", help="显式指定 Agent 标识")
+
+    sub.add_parser("clean", help="立即清理已退出进程遗留的僵尸锁")
+
+    p_logs = sub.add_parser("logs", help="按 Agent 类型与事件类别查看分类日志")
+    p_logs.add_argument("--date", default=None, help="日期 YYYY-MM-DD 或 all，默认今天")
+    p_logs.add_argument("--agent", default="", help="按 Agent 筛选：agy / claude / codex / dsh / opencode / cli")
+    p_logs.add_argument(
+        "--cat",
+        default="",
+        choices=["", "conflicts", "code-edit", "ops-infra", "locks", "broadcast", "sessions"],
+        help="按事件类别筛选",
+    )
+    p_logs.add_argument("--scope", default="", help="按资源路径或服务名模糊筛选")
+    p_logs.add_argument("--outcome", default="", help="按结果筛选：ok / deny / cleaned")
+    p_logs.add_argument("-n", "--limit", type=int, default=30, help="最多显示条数，默认 30")
+    p_logs.add_argument("--stats", action="store_true", help="仅显示按 Agent 与分类汇总统计")
+
+    args = parser.parse_args()
+    if not args.cmd or args.cmd == "status":
+        return cmd_status(args)
+    if args.cmd == "claim":
+        return cmd_claim(args)
+    if args.cmd == "release":
+        return cmd_release(args)
+    if args.cmd == "unlock":
+        return cmd_unlock(args)
+    if args.cmd == "say":
+        return cmd_say(args)
+    if args.cmd == "clean":
+        return cmd_clean(args)
+    if args.cmd == "logs":
+        return cmd_logs(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

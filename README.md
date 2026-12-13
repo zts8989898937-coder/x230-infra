@@ -13,6 +13,13 @@ Arch Linux 自托管服务与远程入口的通用运维脚本、应用模块和
 
 需要搭建同类环境时，可从[恢复路线](RECOVER.md)开始，参考 `examples/` 建立服务编排。实际配置及运行数据由部署者独立维护。
 
+## 2026-12-14 更新
+
+- 升级 `x230/bin/feishu-send` 支持多通道分群路由（`--channel` / `--list-channels` / `channels.json`），新增 `examples/feishu-channels.example.json`；
+- 新增 `examples/agent-coord/` 多 Agent 协同锁（SQLite 互斥锁 + 分类日志 + `agent-lock` CLI 通用化版本）；
+- 补充 `docs/NETWORK-2026-12.md` 的 AnyTLS 预热池、AI 出口固定、macOS DNS 与 5 GHz HE80 实测记录；
+- 清理历史遗留的 `.bak-*` 与 `__pycache__` 文件。
+
 ## 2026-11-18 公开版更新
 
 移除运行配置与防火墙快照，新增 systemd、Compose 和 nginx 示例，停用自动采集入口。 [查看更新提交](https://github.com/zts8989898937-coder/x230-infra/commit/87cae34047e070a529d9f94c634d630c547f597f)

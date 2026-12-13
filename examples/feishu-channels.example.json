@@ -1,0 +1,21 @@
+{
+  "default": "dm",
+  "channels": {
+    "net": {
+      "chat_id": "oc_replace_with_net_group_chat_id",
+      "desc": "网络运维与链路监控告警"
+    },
+    "monitor": {
+      "chat_id": "oc_replace_with_monitor_group_chat_id",
+      "desc": "服务与系统健康监控"
+    },
+    "mc": {
+      "chat_id": "oc_replace_with_mc_group_chat_id",
+      "desc": "Minecraft 生存服玩家与状态播报"
+    },
+    "ai": {
+      "chat_id": "oc_replace_with_ai_group_chat_id",
+      "desc": "AI 任务进度与长会话通知"
+    }
+  }
+}
